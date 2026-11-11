@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-redis-allocation
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: redis-contract
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  allocation.yaml: |
+    schema_version: "1.0.0"
+    endpoint: redis-primary.redis.svc.cluster.local:6379
+    logical_database: 3
+    durable_system_of_record: false
+    key_prefixes:
+      research:cache: general reconstructible cache
+      research:lease: distributed collection and processing leases
+      research:rate: connector rate-limit state
+      research:cursor: short-lived cursor checkpoints before Yugabyte commit
+      research:idempotency: short-lived duplicate suppression
+    rules:
+      - Every key must include the workspace ID when workspace-scoped.
+      - Redis must never be the only copy of evidence, findings, decisions, or credentials.
+      - All cache, lease, rate, cursor, and idempotency keys must have an expiry.
+      - Credentials come from research-data-platform-runtime and are never stored in values.
+

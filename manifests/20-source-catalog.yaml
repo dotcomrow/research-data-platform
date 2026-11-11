@@ -1,0 +1,124 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-source-catalog
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: source-catalog
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  catalog.yaml: |
+    schema_version: "1.0.0"
+    sources:
+      - key: apple-app-store
+        category: software-marketplace
+        auth: public-or-provider-token
+        default_enabled: false
+        content: [products, listings, ratings, reviews, rankings]
+      - key: google-play
+        category: software-marketplace
+        auth: public-or-provider-token
+        default_enabled: false
+        content: [products, listings, ratings, reviews, rankings]
+      - key: reddit
+        category: community
+        auth: oauth
+        default_enabled: false
+        content: [posts, comments, communities, engagement]
+      - key: hacker-news
+        category: community
+        auth: public
+        default_enabled: false
+        content: [stories, comments, engagement]
+      - key: youtube
+        category: media
+        auth: api-key-or-oauth
+        default_enabled: false
+        content: [videos, channels, comments, captions, engagement]
+      - key: product-hunt
+        category: product-launch
+        auth: oauth
+        default_enabled: false
+        content: [products, launches, comments, votes]
+      - key: github
+        category: software-development
+        auth: token-or-app
+        default_enabled: false
+        content: [repositories, issues, discussions, releases, stars]
+      - key: stack-overflow
+        category: community
+        auth: public-or-api-key
+        default_enabled: false
+        content: [questions, answers, tags, engagement]
+      - key: g2
+        category: review-site
+        auth: provider-contract
+        default_enabled: false
+        content: [products, reviews, ratings, comparisons]
+      - key: capterra
+        category: review-site
+        auth: provider-contract
+        default_enabled: false
+        content: [products, reviews, ratings, categories]
+      - key: trustpilot
+        category: review-site
+        auth: provider-contract
+        default_enabled: false
+        content: [businesses, reviews, ratings]
+      - key: public-forum
+        category: community
+        auth: connector-specific
+        default_enabled: false
+        content: [threads, posts, authors, engagement]
+      - key: rss-atom
+        category: syndicated-content
+        auth: public-or-basic
+        default_enabled: false
+        content: [feeds, entries, authors]
+      - key: public-web
+        category: web
+        auth: public
+        default_enabled: false
+        content: [pages, structured-data, links]
+      - key: public-api
+        category: api
+        auth: connector-specific
+        default_enabled: false
+        content: [records, documents, metrics]
+      - key: file-import
+        category: import
+        auth: workspace
+        default_enabled: false
+        content: [csv, json, ndjson, text, documents]
+      - key: manual-note
+        category: first-party-research
+        auth: workspace
+        default_enabled: true
+        content: [notes, interviews, claims, citations]
+      - key: sec-edgar
+        category: financial-filings
+        auth: public-identification
+        default_enabled: false
+        reserved_for_domain_pack: market-intelligence
+        content: [companies, filings, facts]
+      - key: economic-series
+        category: economic-data
+        auth: provider-specific
+        default_enabled: false
+        reserved_for_domain_pack: market-intelligence
+        content: [series, observations, releases]
+      - key: market-data
+        category: financial-market-data
+        auth: licensed-provider
+        default_enabled: false
+        reserved_for_domain_pack: market-intelligence
+        content: [instruments, quotes, trades, bars, corporate-actions]
+      - key: news
+        category: news
+        auth: licensed-provider-or-public
+        default_enabled: false
+        reserved_for_domain_pack: news-intelligence
+        content: [articles, publishers, topics, entities]
+

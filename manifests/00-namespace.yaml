@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/part-of: suncoast-research
+    platform.suncoast.systems/autosize: enabled
+  annotations:
+    linkerd.io/inject: enabled
+    config.linkerd.io/proxy-cpu-request: "25m"
+    config.linkerd.io/proxy-memory-request: "64Mi"
+    config.linkerd.io/skip-outbound-ports: "5433,6379,9092"
+    field.cattle.io/projectId: "local:applications"
+

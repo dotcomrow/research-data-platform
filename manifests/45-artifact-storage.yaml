@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: research-artifact-staging
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: artifact-staging
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  storageClassName: longhorn
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-storage-contract
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: storage-contract
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  storage.yaml: |
+    schema_version: "1.0.0"
+    inline:
+      provider: yugabyte
+      maximum_bytes: 262144
+      durable: true
+    cluster-staging:
+      provider: kubernetes-pvc
+      claim: research-artifact-staging
+      mount_path: /var/lib/research-artifacts
+      durable: false
+      purpose: ingestion staging and replay only
+    cloudflare-r2:
+      provider: s3-compatible
+      enabled: false
+      durable: true
+      credential_ref: secret/research-data-platform/connectors/cloudflare-r2
+    google-cloud-storage:
+      provider: gcs
+      enabled: false
+      durable: true
+      credential_ref: secret/research-data-platform/connectors/google-cloud-storage
+    object_key_pattern: workspaces/{workspace_id}/projects/{project_id}/{captured_date}/{content_sha256}
+    integrity:
+      digest: sha256
+      preserve_original: true
+      immutable_keys: true
+

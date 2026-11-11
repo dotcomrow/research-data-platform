@@ -1,0 +1,120 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: research-database-migrate
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: database-migration
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+    argocd.argoproj.io/sync-options: Replace=true,Force=true
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: research-data-platform
+        app.kubernetes.io/component: database-migration
+      annotations:
+        linkerd.io/inject: "disabled"
+    spec:
+      restartPolicy: Never
+      serviceAccountName: research-data-migrator
+      containers:
+        - name: migrate
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PGHOST
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_HOST } }
+            - name: PGPORT
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_PORT } }
+            - name: PGDATABASE
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_NAME } }
+            - name: PGUSER
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_OWNER_USERNAME } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_OWNER_PASSWORD } }
+            - name: PGSSLMODE
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_SSLMODE } }
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until pg_isready -h "$PGHOST" -p "$PGPORT" -d "$PGDATABASE" -U "$PGUSER"; do
+                echo "Waiting for research database..."
+                sleep 3
+              done
+              psql -X -v ON_ERROR_STOP=1 <<'SQL'
+              CREATE SCHEMA IF NOT EXISTS research;
+              CREATE TABLE IF NOT EXISTS research.schema_migrations (
+                version text PRIMARY KEY,
+                filename text NOT NULL UNIQUE,
+                checksum_sha256 text NOT NULL,
+                execution_ms bigint NOT NULL DEFAULT 0,
+                applied_at timestamptz NOT NULL DEFAULT now()
+              );
+              SQL
+
+              for migration_file in /schema/[0-9][0-9][0-9]-*.sql; do
+                filename="$(basename "$migration_file")"
+                version="${filename%%-*}"
+                checksum="$(sha256sum "$migration_file" | awk '{print $1}')"
+                existing_checksum="$(psql -X -At -v ON_ERROR_STOP=1 -v migration_version="$version" <<'SQL'
+              SELECT checksum_sha256
+              FROM research.schema_migrations
+              WHERE version = :'migration_version';
+              SQL
+              )"
+
+                if [ -n "$existing_checksum" ]; then
+                  if [ "$existing_checksum" != "$checksum" ]; then
+                    echo "Checksum mismatch for applied migration $filename" >&2
+                    echo "database=$existing_checksum manifest=$checksum" >&2
+                    exit 1
+                  fi
+                  echo "Migration $filename already applied"
+                  continue
+                fi
+
+                started_at="$(date +%s)"
+                echo "Applying migration $filename"
+                psql -X -v ON_ERROR_STOP=1 -f "$migration_file"
+                finished_at="$(date +%s)"
+                execution_ms=$(( (finished_at - started_at) * 1000 ))
+                psql -X -v ON_ERROR_STOP=1 \
+                  -v migration_version="$version" \
+                  -v migration_filename="$filename" \
+                  -v migration_checksum="$checksum" \
+                  -v migration_execution_ms="$execution_ms" <<'SQL'
+              INSERT INTO research.schema_migrations
+                (version, filename, checksum_sha256, execution_ms)
+              VALUES
+                (:'migration_version', :'migration_filename', :'migration_checksum', :migration_execution_ms);
+              SQL
+              done
+
+              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 6
+              psql -X -At -v ON_ERROR_STOP=1 -c \
+                "SELECT version || '|' || description FROM research.schema_versions ORDER BY applied_at;"
+              test "$(psql -X -At -c "SELECT count(*) FROM research.source_types")" -ge 21
+              test "$(psql -X -At -c "SELECT count(*) FROM research.domain_packs")" -ge 2
+              test "$(psql -X -At -c "SELECT count(*) FROM research.processor_definitions")" -ge 5
+              test "$(psql -X -At -c "SELECT count(*) FROM research.metric_definitions")" -ge 5
+              test "$(psql -X -At -c "SELECT count(*) FROM research.vector_search_profiles")" -ge 3
+              echo "Research database migration and seed verification complete"
+          volumeMounts:
+            - name: schema
+              mountPath: /schema
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+      volumes:
+        - name: schema
+          configMap:
+            name: research-database-schema
+

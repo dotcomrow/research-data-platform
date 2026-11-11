@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-event-contracts
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: event-contracts
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  envelope.schema.json: |
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.suncoast.systems/research/event-envelope/1.0.0",
+      "title": "Research event envelope",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id", "event_type", "schema_version", "occurred_at",
+        "domain_pack_key", "domain_pack_version", "correlation_id",
+        "idempotency_key", "producer", "payload"
+      ],
+      "properties": {
+        "event_id": { "type": "string", "format": "uuid" },
+        "event_type": { "type": "string", "minLength": 3 },
+        "schema_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "occurred_at": { "type": "string", "format": "date-time" },
+        "workspace_id": { "type": ["string", "null"], "format": "uuid" },
+        "project_id": { "type": ["string", "null"], "format": "uuid" },
+        "domain_pack_key": { "type": "string", "minLength": 1 },
+        "domain_pack_version": { "type": "string", "minLength": 1 },
+        "correlation_id": { "type": "string", "format": "uuid" },
+        "causation_id": { "type": ["string", "null"], "format": "uuid" },
+        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "producer": { "type": "string", "minLength": 1 },
+        "payload": { "type": "object" }
+      }
+    }
+  topics.yaml: |
+    schema_version: "1.0.0"
+    topics:
+      research.collection.commands.v1: collection requests
+      research.collection.events.v1: collection lifecycle events
+      research.artifact.ingested.v1: immutable artifacts accepted
+      research.processing.commands.v1: artifact-processing requests
+      research.processing.events.v1: versioned processing lifecycle events
+      research.observation.extracted.v1: derived observations created
+      research.embedding.commands.v1: semantic embedding requests
+      research.signal.computed.v1: features and signals computed
+      research.metrics.computed.v1: time-windowed concept, relationship, and source metrics
+      research.finding.scored.v1: findings scored or rescored
+      research.question.commands.v1: evidence-retrieval and question-answering requests
+      research.answer.generated.v1: evidence-grounded answers generated
+      research.alert.commands.v1: alert-delivery requests
+      research.report.commands.v1: report-generation requests
+      research.entity.state.v1: compacted entity state
+      research.finding.state.v1: compacted finding state
+      research.events.dlq.v1: terminal processing failures
+

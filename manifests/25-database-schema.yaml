@@ -1,0 +1,1818 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-database-schema
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: database-schema
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  001-core.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE EXTENSION IF NOT EXISTS pgcrypto;
+    CREATE SCHEMA IF NOT EXISTS research AUTHORIZATION research_owner;
+    ALTER SCHEMA research OWNER TO research_owner;
+    REVOKE ALL ON SCHEMA research FROM PUBLIC;
+
+    CREATE OR REPLACE FUNCTION research.set_updated_at()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      NEW.updated_at = now();
+      RETURN NEW;
+    END;
+    $$;
+
+    CREATE TABLE IF NOT EXISTS research.schema_versions (
+      version text PRIMARY KEY,
+      description text NOT NULL,
+      applied_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.schema_migrations (
+      version text PRIMARY KEY,
+      filename text NOT NULL UNIQUE,
+      checksum_sha256 text NOT NULL,
+      execution_ms bigint NOT NULL DEFAULT 0,
+      applied_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.workspaces (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_key text NOT NULL UNIQUE,
+      name text NOT NULL,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','archived')),
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.workspace_principals (
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      subject_type text NOT NULL DEFAULT 'user' CHECK (subject_type IN ('user','group','service')),
+      subject_id text NOT NULL,
+      workspace_role text NOT NULL CHECK (workspace_role IN ('owner','administrator','researcher','viewer','service')),
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('invited','active','suspended','removed')),
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (workspace_id, subject_type, subject_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.projects (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_key text NOT NULL,
+      name text NOT NULL,
+      description text,
+      research_question text,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','paused','completed','archived')),
+      settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_by text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (workspace_id, project_key)
+    );
+    CREATE INDEX IF NOT EXISTS projects_workspace_status_idx ON research.projects(workspace_id, status);
+
+    CREATE TABLE IF NOT EXISTS research.domain_packs (
+      domain_pack_key text NOT NULL,
+      version text NOT NULL,
+      name text NOT NULL,
+      description text,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','deprecated')),
+      definition jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (domain_pack_key, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.project_domain_packs (
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      domain_pack_key text NOT NULL,
+      domain_pack_version text NOT NULL,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      enabled boolean NOT NULL DEFAULT true,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (project_id, domain_pack_key),
+      FOREIGN KEY (domain_pack_key, domain_pack_version)
+        REFERENCES research.domain_packs(domain_pack_key, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.source_types (
+      source_type_key text PRIMARY KEY,
+      category text NOT NULL,
+      name text NOT NULL,
+      auth_type text NOT NULL,
+      reserved_domain_pack text,
+      enabled_by_default boolean NOT NULL DEFAULT false,
+      capabilities jsonb NOT NULL DEFAULT '[]'::jsonb,
+      policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.source_connections (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      source_type_key text NOT NULL REFERENCES research.source_types(source_type_key),
+      connection_key text NOT NULL,
+      name text NOT NULL,
+      status text NOT NULL DEFAULT 'disabled' CHECK (status IN ('disabled','configured','active','degraded','paused')),
+      credential_ref text,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      collection_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      rate_limit_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      last_health_at timestamptz,
+      last_health_status text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (workspace_id, connection_key)
+    );
+    CREATE INDEX IF NOT EXISTS source_connections_workspace_source_idx
+      ON research.source_connections(workspace_id, source_type_key, status);
+
+    CREATE TABLE IF NOT EXISTS research.search_queries (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      query_key text NOT NULL,
+      name text NOT NULL,
+      query_type text NOT NULL DEFAULT 'search',
+      query_text text,
+      query_definition jsonb NOT NULL DEFAULT '{}'::jsonb,
+      enabled boolean NOT NULL DEFAULT true,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (project_id, query_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.collection_specs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      source_connection_id uuid NOT NULL REFERENCES research.source_connections(id) ON DELETE CASCADE,
+      search_query_id uuid REFERENCES research.search_queries(id) ON DELETE SET NULL,
+      spec_key text NOT NULL,
+      name text NOT NULL,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','paused','archived')),
+      schedule text,
+      cursor_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      capture_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      transform_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (project_id, spec_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.collection_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      collection_spec_id uuid NOT NULL REFERENCES research.collection_specs(id) ON DELETE CASCADE,
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      idempotency_key text NOT NULL,
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','partial','failed','cancelled')),
+      requested_at timestamptz NOT NULL DEFAULT now(),
+      started_at timestamptz,
+      finished_at timestamptz,
+      cursor_before jsonb,
+      cursor_after jsonb,
+      records_seen bigint NOT NULL DEFAULT 0,
+      artifacts_created bigint NOT NULL DEFAULT 0,
+      artifacts_updated bigint NOT NULL DEFAULT 0,
+      errors_count bigint NOT NULL DEFAULT 0,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      error_summary text,
+      correlation_id uuid NOT NULL DEFAULT gen_random_uuid(),
+      UNIQUE (collection_spec_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS collection_runs_project_status_idx
+      ON research.collection_runs(project_id, status, requested_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.ingestion_cursors (
+      collection_spec_id uuid PRIMARY KEY REFERENCES research.collection_specs(id) ON DELETE CASCADE,
+      cursor_value jsonb NOT NULL DEFAULT '{}'::jsonb,
+      watermark_at timestamptz,
+      version bigint NOT NULL DEFAULT 1,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.artifacts (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      collection_run_id uuid REFERENCES research.collection_runs(id) ON DELETE SET NULL,
+      source_connection_id uuid NOT NULL REFERENCES research.source_connections(id),
+      artifact_type text NOT NULL,
+      source_external_id text,
+      canonical_url text,
+      title text,
+      media_type text,
+      language text,
+      author_external_id text,
+      published_at timestamptz,
+      captured_at timestamptz NOT NULL DEFAULT now(),
+      content_sha256 text NOT NULL,
+      content_bytes bigint,
+      body_text text,
+      inline_payload jsonb,
+      object_uri text,
+      storage_profile text NOT NULL DEFAULT 'inline',
+      source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      deleted_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (body_text IS NOT NULL OR inline_payload IS NOT NULL OR object_uri IS NOT NULL)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS artifacts_source_external_unique
+      ON research.artifacts(source_connection_id, source_external_id)
+      WHERE source_external_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS artifacts_project_captured_idx
+      ON research.artifacts(project_id, captured_at DESC);
+    CREATE INDEX IF NOT EXISTS artifacts_content_sha_idx ON research.artifacts(content_sha256);
+
+    CREATE TABLE IF NOT EXISTS research.entities (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      entity_type text NOT NULL,
+      entity_key text NOT NULL,
+      display_name text NOT NULL,
+      canonical_uri text,
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      first_seen_at timestamptz NOT NULL DEFAULT now(),
+      last_seen_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (workspace_id, entity_type, entity_key)
+    );
+    CREATE INDEX IF NOT EXISTS entities_workspace_type_idx ON research.entities(workspace_id, entity_type);
+
+    CREATE TABLE IF NOT EXISTS research.entity_aliases (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      source_type_key text REFERENCES research.source_types(source_type_key),
+      alias_type text NOT NULL,
+      alias_value text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (entity_id, alias_type, alias_value)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.artifact_entities (
+      artifact_id uuid NOT NULL REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      relationship_type text NOT NULL DEFAULT 'mentions',
+      confidence numeric(5,4) NOT NULL DEFAULT 1 CHECK (confidence >= 0 AND confidence <= 1),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (artifact_id, entity_id, relationship_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.evidence_items (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      artifact_id uuid NOT NULL REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      entity_id uuid REFERENCES research.entities(id) ON DELETE SET NULL,
+      evidence_type text NOT NULL,
+      excerpt text,
+      locator jsonb NOT NULL DEFAULT '{}'::jsonb,
+      sentiment numeric(6,5) CHECK (sentiment >= -1 AND sentiment <= 1),
+      confidence numeric(5,4) NOT NULL DEFAULT 1 CHECK (confidence >= 0 AND confidence <= 1),
+      observed_at timestamptz,
+      provenance jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS evidence_project_type_idx
+      ON research.evidence_items(project_id, evidence_type, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.observations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      entity_id uuid REFERENCES research.entities(id) ON DELETE SET NULL,
+      observation_type text NOT NULL,
+      label text,
+      polarity text CHECK (polarity IS NULL OR polarity IN ('negative','neutral','positive','mixed')),
+      value_text text,
+      value_number numeric,
+      value_json jsonb,
+      confidence numeric(5,4) NOT NULL DEFAULT 1 CHECK (confidence >= 0 AND confidence <= 1),
+      evidence_count integer NOT NULL DEFAULT 0,
+      model_ref text,
+      observed_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS observations_project_type_idx
+      ON research.observations(project_id, observation_type, observed_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.observation_evidence (
+      observation_id uuid NOT NULL REFERENCES research.observations(id) ON DELETE CASCADE,
+      evidence_item_id uuid NOT NULL REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      contribution numeric(5,4) NOT NULL DEFAULT 1 CHECK (contribution >= 0 AND contribution <= 1),
+      PRIMARY KEY (observation_id, evidence_item_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.embeddings (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      subject_type text NOT NULL,
+      subject_id uuid NOT NULL,
+      model_key text NOT NULL,
+      model_version text NOT NULL,
+      dimensions integer NOT NULL CHECK (dimensions > 0),
+      embedding_values real[],
+      object_uri text,
+      content_sha256 text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (embedding_values IS NOT NULL OR object_uri IS NOT NULL),
+      CHECK (embedding_values IS NULL OR array_length(embedding_values, 1) = dimensions),
+      UNIQUE (subject_type, subject_id, model_key, model_version, content_sha256)
+    );
+    CREATE INDEX IF NOT EXISTS embeddings_subject_idx
+      ON research.embeddings(workspace_id, project_id, subject_type, subject_id);
+
+    CREATE TABLE IF NOT EXISTS research.clusters (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      cluster_type text NOT NULL,
+      title text NOT NULL,
+      summary text,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','merged','dismissed','archived')),
+      member_count integer NOT NULL DEFAULT 0,
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      model_ref text,
+      first_seen_at timestamptz,
+      last_seen_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS clusters_project_type_idx ON research.clusters(project_id, cluster_type, status);
+
+    CREATE TABLE IF NOT EXISTS research.cluster_observations (
+      cluster_id uuid NOT NULL REFERENCES research.clusters(id) ON DELETE CASCADE,
+      observation_id uuid NOT NULL REFERENCES research.observations(id) ON DELETE CASCADE,
+      membership_score numeric(5,4) NOT NULL DEFAULT 1 CHECK (membership_score >= 0 AND membership_score <= 1),
+      PRIMARY KEY (cluster_id, observation_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.features (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      subject_type text NOT NULL,
+      subject_id uuid NOT NULL,
+      feature_key text NOT NULL,
+      feature_version text NOT NULL,
+      value_number numeric,
+      value_json jsonb,
+      window_start timestamptz,
+      window_end timestamptz,
+      computed_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (subject_type, subject_id, feature_key, feature_version, window_end)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.signals (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      entity_id uuid REFERENCES research.entities(id) ON DELETE SET NULL,
+      signal_type text NOT NULL,
+      direction text CHECK (direction IS NULL OR direction IN ('down','flat','up','volatile')),
+      value numeric,
+      normalized_value numeric,
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      period_start timestamptz,
+      period_end timestamptz,
+      inputs jsonb NOT NULL DEFAULT '{}'::jsonb,
+      model_ref text,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS signals_project_type_period_idx
+      ON research.signals(project_id, signal_type, period_end DESC);
+
+    CREATE TABLE IF NOT EXISTS research.score_models (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      domain_pack_key text NOT NULL,
+      domain_pack_version text NOT NULL,
+      model_key text NOT NULL,
+      version text NOT NULL,
+      name text NOT NULL,
+      definition jsonb NOT NULL,
+      active boolean NOT NULL DEFAULT false,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (domain_pack_key, model_key, version),
+      FOREIGN KEY (domain_pack_key, domain_pack_version)
+        REFERENCES research.domain_packs(domain_pack_key, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.findings (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      finding_type text NOT NULL,
+      title text NOT NULL,
+      thesis text,
+      status text NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate','watching','promoted','rejected','archived')),
+      priority text CHECK (priority IS NULL OR priority IN ('low','medium','high','urgent')),
+      current_score numeric(7,3),
+      score_version text,
+      evidence_count integer NOT NULL DEFAULT 0,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      first_seen_at timestamptz NOT NULL DEFAULT now(),
+      last_seen_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS findings_project_feed_idx
+      ON research.findings(project_id, status, current_score DESC, last_seen_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.finding_evidence (
+      finding_id uuid NOT NULL REFERENCES research.findings(id) ON DELETE CASCADE,
+      evidence_item_id uuid NOT NULL REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      weight numeric(6,5) NOT NULL DEFAULT 1,
+      rationale text,
+      PRIMARY KEY (finding_id, evidence_item_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.finding_signals (
+      finding_id uuid NOT NULL REFERENCES research.findings(id) ON DELETE CASCADE,
+      signal_id uuid NOT NULL REFERENCES research.signals(id) ON DELETE CASCADE,
+      weight numeric(6,5) NOT NULL DEFAULT 1,
+      PRIMARY KEY (finding_id, signal_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.finding_scores (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      finding_id uuid NOT NULL REFERENCES research.findings(id) ON DELETE CASCADE,
+      score_model_id uuid NOT NULL REFERENCES research.score_models(id),
+      score numeric(7,3) NOT NULL,
+      components jsonb NOT NULL DEFAULT '{}'::jsonb,
+      explanation text,
+      computed_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (finding_id, score_model_id, computed_at)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.decisions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      finding_id uuid REFERENCES research.findings(id) ON DELETE SET NULL,
+      decision_type text NOT NULL,
+      status text NOT NULL DEFAULT 'recorded',
+      rationale text,
+      decided_by text,
+      decided_at timestamptz NOT NULL DEFAULT now(),
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb
+    );
+
+    CREATE TABLE IF NOT EXISTS research.evaluations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      finding_id uuid REFERENCES research.findings(id) ON DELETE SET NULL,
+      evaluation_type text NOT NULL,
+      outcome text,
+      value_number numeric,
+      details jsonb NOT NULL DEFAULT '{}'::jsonb,
+      evaluated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.watchlists (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      description text,
+      created_by text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.watchlist_items (
+      watchlist_id uuid NOT NULL REFERENCES research.watchlists(id) ON DELETE CASCADE,
+      item_type text NOT NULL,
+      item_id uuid NOT NULL,
+      notes text,
+      added_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (watchlist_id, item_type, item_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.alert_rules (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      enabled boolean NOT NULL DEFAULT true,
+      rule_definition jsonb NOT NULL,
+      delivery_policy jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.alerts (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      alert_rule_id uuid NOT NULL REFERENCES research.alert_rules(id) ON DELETE CASCADE,
+      finding_id uuid REFERENCES research.findings(id) ON DELETE SET NULL,
+      status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','queued','sent','suppressed','failed')),
+      payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+      idempotency_key text NOT NULL UNIQUE,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      delivered_at timestamptz
+    );
+
+    CREATE TABLE IF NOT EXISTS research.reports (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      report_type text NOT NULL,
+      title text NOT NULL,
+      status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','generating','ready','failed','archived')),
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_by text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.report_versions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      report_id uuid NOT NULL REFERENCES research.reports(id) ON DELETE CASCADE,
+      version integer NOT NULL,
+      content jsonb,
+      object_uri text,
+      content_sha256 text,
+      generated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (report_id, version),
+      CHECK (content IS NOT NULL OR object_uri IS NOT NULL)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.storage_profiles (
+      profile_key text PRIMARY KEY,
+      provider text NOT NULL,
+      enabled boolean NOT NULL DEFAULT false,
+      durable boolean NOT NULL DEFAULT false,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      credential_ref text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.retention_policies (
+      policy_key text PRIMARY KEY,
+      subject_type text NOT NULL,
+      retain_days integer,
+      archive_after_days integer,
+      delete_mode text NOT NULL DEFAULT 'soft' CHECK (delete_mode IN ('soft','hard','provider-policy')),
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.outbox_events (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      topic text NOT NULL,
+      event_type text NOT NULL,
+      schema_version text NOT NULL,
+      domain_pack_key text NOT NULL,
+      domain_pack_version text NOT NULL,
+      correlation_id uuid NOT NULL,
+      causation_id uuid,
+      idempotency_key text NOT NULL UNIQUE,
+      payload jsonb NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      published_at timestamptz,
+      publish_attempts integer NOT NULL DEFAULT 0,
+      last_error text
+    );
+    CREATE INDEX IF NOT EXISTS outbox_unpublished_idx
+      ON research.outbox_events(created_at) WHERE published_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS research.processing_failures (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      stage text NOT NULL,
+      source_reference text,
+      correlation_id uuid,
+      error_class text,
+      error_message text NOT NULL,
+      retryable boolean NOT NULL DEFAULT false,
+      attempts integer NOT NULL DEFAULT 1,
+      payload jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      resolved_at timestamptz
+    );
+
+    -- Initial app-opportunity domain extension.
+    CREATE TABLE IF NOT EXISTS research.software_products (
+      entity_id uuid PRIMARY KEY REFERENCES research.entities(id) ON DELETE CASCADE,
+      product_kind text NOT NULL DEFAULT 'application',
+      publisher_name text,
+      website_url text,
+      primary_platform text,
+      monetization_model text,
+      first_released_at timestamptz,
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.software_listings (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      product_entity_id uuid NOT NULL REFERENCES research.software_products(entity_id) ON DELETE CASCADE,
+      source_connection_id uuid NOT NULL REFERENCES research.source_connections(id),
+      external_id text NOT NULL,
+      listing_url text,
+      title text NOT NULL,
+      category text,
+      price_amount numeric,
+      price_currency text,
+      rating numeric(4,3),
+      rating_count bigint,
+      adoption_signal numeric,
+      version_text text,
+      snapshot_at timestamptz NOT NULL,
+      raw_metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      UNIQUE (source_connection_id, external_id, snapshot_at)
+    );
+    CREATE INDEX IF NOT EXISTS software_listings_product_snapshot_idx
+      ON research.software_listings(product_entity_id, snapshot_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.software_feedback (
+      evidence_item_id uuid PRIMARY KEY REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      product_entity_id uuid NOT NULL REFERENCES research.software_products(entity_id) ON DELETE CASCADE,
+      feedback_kind text NOT NULL CHECK (feedback_kind IN ('complaint','feature-request','strength','question','workaround','comparison','other')),
+      rating numeric(4,2),
+      helpful_count integer,
+      feature_area text,
+      user_segment text,
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb
+    );
+    CREATE INDEX IF NOT EXISTS software_feedback_product_kind_idx
+      ON research.software_feedback(product_entity_id, feedback_kind);
+
+    CREATE TABLE IF NOT EXISTS research.competitor_relationships (
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      subject_entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      competitor_entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      relationship_type text NOT NULL DEFAULT 'direct',
+      strength numeric(5,4) CHECK (strength >= 0 AND strength <= 1),
+      evidence jsonb NOT NULL DEFAULT '{}'::jsonb,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (project_id, subject_entity_id, competitor_entity_id)
+    );
+
+    CREATE OR REPLACE FUNCTION research.enforce_artifact_immutability()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      IF OLD.workspace_id IS DISTINCT FROM NEW.workspace_id
+         OR OLD.project_id IS DISTINCT FROM NEW.project_id
+         OR OLD.source_connection_id IS DISTINCT FROM NEW.source_connection_id
+         OR OLD.source_external_id IS DISTINCT FROM NEW.source_external_id
+         OR OLD.canonical_url IS DISTINCT FROM NEW.canonical_url
+         OR OLD.content_sha256 IS DISTINCT FROM NEW.content_sha256
+         OR OLD.body_text IS DISTINCT FROM NEW.body_text
+         OR OLD.inline_payload IS DISTINCT FROM NEW.inline_payload
+         OR OLD.object_uri IS DISTINCT FROM NEW.object_uri
+         OR OLD.captured_at IS DISTINCT FROM NEW.captured_at THEN
+        RAISE EXCEPTION 'Captured research artifacts are immutable; create a new artifact version';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+
+    INSERT INTO research.domain_packs
+      (domain_pack_key, version, name, description, status, definition)
+    VALUES
+      ('core', '1.0.0', 'Research intelligence core', 'Domain-neutral evidence and opportunity intelligence model.', 'active', '{"entity_types":["organization","person","product","topic"],"finding_types":["opportunity","risk","trend"]}'::jsonb),
+      ('app-opportunity', '1.0.0', 'Application opportunity discovery', 'Software products, marketplace listings, feedback demand, and competitor analysis.', 'active', '{"entity_types":["software-product","publisher","feature-area"],"observation_types":["complaint","feature-request","strength","workaround","willingness-to-pay"],"finding_types":["app-opportunity"]}'::jsonb)
+    ON CONFLICT (domain_pack_key, version) DO UPDATE SET
+      name = EXCLUDED.name,
+      description = EXCLUDED.description,
+      status = EXCLUDED.status,
+      definition = EXCLUDED.definition,
+      updated_at = now();
+
+    INSERT INTO research.source_types
+      (source_type_key, category, name, auth_type, reserved_domain_pack, enabled_by_default, capabilities)
+    VALUES
+      ('apple-app-store','software-marketplace','Apple App Store','public-or-provider-token',NULL,false,'["products","listings","ratings","reviews","rankings"]'),
+      ('google-play','software-marketplace','Google Play','public-or-provider-token',NULL,false,'["products","listings","ratings","reviews","rankings"]'),
+      ('reddit','community','Reddit','oauth',NULL,false,'["posts","comments","communities","engagement"]'),
+      ('hacker-news','community','Hacker News','public',NULL,false,'["stories","comments","engagement"]'),
+      ('youtube','media','YouTube','api-key-or-oauth',NULL,false,'["videos","channels","comments","captions","engagement"]'),
+      ('product-hunt','product-launch','Product Hunt','oauth',NULL,false,'["products","launches","comments","votes"]'),
+      ('github','software-development','GitHub','token-or-app',NULL,false,'["repositories","issues","discussions","releases","stars"]'),
+      ('stack-overflow','community','Stack Overflow','public-or-api-key',NULL,false,'["questions","answers","tags","engagement"]'),
+      ('g2','review-site','G2','provider-contract',NULL,false,'["products","reviews","ratings","comparisons"]'),
+      ('capterra','review-site','Capterra','provider-contract',NULL,false,'["products","reviews","ratings","categories"]'),
+      ('trustpilot','review-site','Trustpilot','provider-contract',NULL,false,'["businesses","reviews","ratings"]'),
+      ('public-forum','community','Public forum','connector-specific',NULL,false,'["threads","posts","authors","engagement"]'),
+      ('rss-atom','syndicated-content','RSS or Atom','public-or-basic',NULL,false,'["feeds","entries","authors"]'),
+      ('public-web','web','Public web','public',NULL,false,'["pages","structured-data","links"]'),
+      ('public-api','api','Public API','connector-specific',NULL,false,'["records","documents","metrics"]'),
+      ('file-import','import','File import','workspace',NULL,false,'["csv","json","ndjson","text","documents"]'),
+      ('manual-note','first-party-research','Manual research note','workspace',NULL,true,'["notes","interviews","claims","citations"]'),
+      ('sec-edgar','financial-filings','SEC EDGAR','public-identification','market-intelligence',false,'["companies","filings","facts"]'),
+      ('economic-series','economic-data','Economic series','provider-specific','market-intelligence',false,'["series","observations","releases"]'),
+      ('market-data','financial-market-data','Market data','licensed-provider','market-intelligence',false,'["instruments","quotes","trades","bars","corporate-actions"]'),
+      ('news','news','News','licensed-provider-or-public','news-intelligence',false,'["articles","publishers","topics","entities"]')
+    ON CONFLICT (source_type_key) DO UPDATE SET
+      category = EXCLUDED.category,
+      name = EXCLUDED.name,
+      auth_type = EXCLUDED.auth_type,
+      reserved_domain_pack = EXCLUDED.reserved_domain_pack,
+      enabled_by_default = EXCLUDED.enabled_by_default,
+      capabilities = EXCLUDED.capabilities,
+      updated_at = now();
+
+    INSERT INTO research.storage_profiles
+      (profile_key, provider, enabled, durable, configuration, credential_ref)
+    VALUES
+      ('inline','yugabyte',true,true,'{"maximum_bytes":262144}'::jsonb,NULL),
+      ('cluster-staging','kubernetes-pvc',true,false,'{"claim":"research-artifact-staging","mount_path":"/var/lib/research-artifacts"}'::jsonb,NULL),
+      ('cloudflare-r2','s3-compatible',false,true,'{"bucket_required":true}'::jsonb,'secret/research-data-platform/connectors/cloudflare-r2'),
+      ('google-cloud-storage','gcs',false,true,'{"bucket_required":true}'::jsonb,'secret/research-data-platform/connectors/google-cloud-storage')
+    ON CONFLICT (profile_key) DO UPDATE SET
+      provider = EXCLUDED.provider,
+      durable = EXCLUDED.durable,
+      configuration = EXCLUDED.configuration,
+      credential_ref = EXCLUDED.credential_ref,
+      updated_at = now();
+
+    INSERT INTO research.retention_policies
+      (policy_key, subject_type, retain_days, archive_after_days, delete_mode, configuration)
+    VALUES
+      ('raw-public-evidence','artifact',3650,30,'provider-policy','{"preserve_hash_and_provenance":true,"workspace_override_allowed":true}'::jsonb),
+      ('collection-run-history','collection-run',90,NULL,'hard','{}'::jsonb),
+      ('processing-failures','processing-failure',30,NULL,'hard','{}'::jsonb),
+      ('kafka-operational-events','kafka-topic',7,NULL,'provider-policy','{}'::jsonb)
+    ON CONFLICT (policy_key) DO UPDATE SET
+      retain_days = EXCLUDED.retain_days,
+      archive_after_days = EXCLUDED.archive_after_days,
+      delete_mode = EXCLUDED.delete_mode,
+      configuration = EXCLUDED.configuration,
+      updated_at = now();
+
+    INSERT INTO research.score_models
+      (domain_pack_key, domain_pack_version, model_key, version, name, definition, active)
+    VALUES
+      ('app-opportunity','1.0.0','opportunity-score','1.0.0','App opportunity score',
+       '{"scale":{"minimum":0,"maximum":100},"components":{"pain_intensity":0.25,"feature_convergence":0.20,"discussion_velocity":0.15,"market_activity":0.10,"willingness_to_pay":0.15,"competition_gap":0.10,"build_feasibility":0.05}}'::jsonb,
+       true)
+    ON CONFLICT (domain_pack_key, model_key, version) DO UPDATE SET
+      definition = EXCLUDED.definition,
+      active = EXCLUDED.active;
+
+    DROP TRIGGER IF EXISTS workspaces_set_updated_at ON research.workspaces;
+    CREATE TRIGGER workspaces_set_updated_at BEFORE UPDATE ON research.workspaces
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS projects_set_updated_at ON research.projects;
+    CREATE TRIGGER projects_set_updated_at BEFORE UPDATE ON research.projects
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS source_connections_set_updated_at ON research.source_connections;
+    CREATE TRIGGER source_connections_set_updated_at BEFORE UPDATE ON research.source_connections
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS collection_specs_set_updated_at ON research.collection_specs;
+    CREATE TRIGGER collection_specs_set_updated_at BEFORE UPDATE ON research.collection_specs
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS entities_set_updated_at ON research.entities;
+    CREATE TRIGGER entities_set_updated_at BEFORE UPDATE ON research.entities
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS findings_set_updated_at ON research.findings;
+    CREATE TRIGGER findings_set_updated_at BEFORE UPDATE ON research.findings
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS artifacts_enforce_immutability ON research.artifacts;
+    CREATE TRIGGER artifacts_enforce_immutability BEFORE UPDATE ON research.artifacts
+      FOR EACH ROW EXECUTE FUNCTION research.enforce_artifact_immutability();
+
+    CREATE OR REPLACE VIEW research.opportunity_feed AS
+    SELECT
+      f.id,
+      f.workspace_id,
+      f.project_id,
+      p.name AS project_name,
+      f.finding_type,
+      f.title,
+      f.thesis,
+      f.status,
+      f.priority,
+      f.current_score,
+      f.score_version,
+      f.evidence_count,
+      f.metrics,
+      f.first_seen_at,
+      f.last_seen_at,
+      f.updated_at
+    FROM research.findings f
+    JOIN research.projects p ON p.id = f.project_id
+    WHERE f.status <> 'archived';
+
+    CREATE OR REPLACE VIEW research.source_health AS
+    SELECT
+      sc.id,
+      sc.workspace_id,
+      sc.source_type_key,
+      st.name AS source_name,
+      sc.connection_key,
+      sc.name AS connection_name,
+      sc.status,
+      sc.last_health_at,
+      sc.last_health_status,
+      max(cr.finished_at) AS last_collection_at,
+      count(cr.id) FILTER (WHERE cr.status = 'failed') AS failed_runs
+    FROM research.source_connections sc
+    JOIN research.source_types st ON st.source_type_key = sc.source_type_key
+    LEFT JOIN research.collection_specs cs ON cs.source_connection_id = sc.id
+    LEFT JOIN research.collection_runs cr ON cr.collection_spec_id = cs.id
+    GROUP BY sc.id, sc.workspace_id, sc.source_type_key, st.name, sc.connection_key,
+             sc.name, sc.status, sc.last_health_at, sc.last_health_status;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-09.1', 'Initial generic research schema and app-opportunity domain pack')
+    ON CONFLICT (version) DO NOTHING;
+
+    GRANT CONNECT ON DATABASE research TO research_owner, research_app, research_ingest, research_readonly;
+    GRANT USAGE ON SCHEMA research TO research_app, research_ingest, research_readonly;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA research TO research_app;
+    REVOKE DELETE ON research.artifacts, research.evidence_items FROM research_app;
+    GRANT SELECT ON ALL TABLES IN SCHEMA research TO research_readonly;
+    GRANT SELECT, INSERT, UPDATE ON
+      research.collection_runs,
+      research.ingestion_cursors,
+      research.artifacts,
+      research.entities,
+      research.entity_aliases,
+      research.artifact_entities,
+      research.evidence_items,
+      research.observations,
+      research.observation_evidence,
+      research.embeddings,
+      research.clusters,
+      research.cluster_observations,
+      research.features,
+      research.signals,
+      research.findings,
+      research.finding_evidence,
+      research.finding_signals,
+      research.finding_scores,
+      research.outbox_events,
+      research.processing_failures,
+      research.software_products,
+      research.software_listings,
+      research.software_feedback,
+      research.competitor_relationships
+    TO research_ingest;
+    GRANT DELETE ON research.processing_failures TO research_ingest;
+    GRANT SELECT ON research.source_types, research.source_connections,
+      research.search_queries, research.collection_specs, research.domain_packs,
+      research.project_domain_packs, research.score_models, research.storage_profiles,
+      research.retention_policies, research.projects, research.workspaces
+    TO research_ingest;
+
+    ALTER DEFAULT PRIVILEGES FOR ROLE research_owner IN SCHEMA research
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO research_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE research_owner IN SCHEMA research
+      GRANT SELECT ON TABLES TO research_readonly;
+    ALTER DEFAULT PRIVILEGES FOR ROLE research_owner IN SCHEMA research
+      GRANT USAGE, SELECT ON SEQUENCES TO research_app, research_ingest;
+
+    COMMIT;
+  003-concept-graph.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.entity_mentions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      artifact_id uuid NOT NULL REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      evidence_item_id uuid REFERENCES research.evidence_items(id) ON DELETE SET NULL,
+      entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      processing_run_id uuid REFERENCES research.processing_runs(id) ON DELETE SET NULL,
+      mention_role text NOT NULL DEFAULT 'topic',
+      mention_count integer NOT NULL DEFAULT 1 CHECK (mention_count > 0),
+      relevance numeric(5,4) CHECK (relevance >= 0 AND relevance <= 1),
+      sentiment numeric(6,5) CHECK (sentiment >= -1 AND sentiment <= 1),
+      confidence numeric(5,4) NOT NULL DEFAULT 1 CHECK (confidence >= 0 AND confidence <= 1),
+      context_excerpt text,
+      locator jsonb NOT NULL DEFAULT '{}'::jsonb,
+      extraction_metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS entity_mentions_entity_project_idx
+      ON research.entity_mentions(entity_id, project_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS entity_mentions_artifact_idx
+      ON research.entity_mentions(artifact_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.entity_relationships (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      subject_entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      relationship_type text NOT NULL,
+      object_entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      directed boolean NOT NULL DEFAULT true,
+      weight numeric(12,6),
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      evidence_count integer NOT NULL DEFAULT 0 CHECK (evidence_count >= 0),
+      first_seen_at timestamptz NOT NULL DEFAULT now(),
+      last_seen_at timestamptz NOT NULL DEFAULT now(),
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (subject_entity_id <> object_entity_id),
+      UNIQUE (project_id, subject_entity_id, relationship_type, object_entity_id)
+    );
+    CREATE INDEX IF NOT EXISTS entity_relationships_subject_idx
+      ON research.entity_relationships(project_id, subject_entity_id, relationship_type);
+    CREATE INDEX IF NOT EXISTS entity_relationships_object_idx
+      ON research.entity_relationships(project_id, object_entity_id, relationship_type);
+
+    CREATE TABLE IF NOT EXISTS research.entity_relationship_evidence (
+      relationship_id uuid NOT NULL REFERENCES research.entity_relationships(id) ON DELETE CASCADE,
+      evidence_item_id uuid NOT NULL REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      contribution numeric(5,4) NOT NULL DEFAULT 1 CHECK (contribution >= 0 AND contribution <= 1),
+      rationale text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (relationship_id, evidence_item_id)
+    );
+
+    DROP TRIGGER IF EXISTS entity_relationships_set_updated_at ON research.entity_relationships;
+    CREATE TRIGGER entity_relationships_set_updated_at BEFORE UPDATE ON research.entity_relationships
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+
+    CREATE OR REPLACE VIEW research.concept_source_backlinks
+    WITH (security_invoker = true) AS
+    SELECT
+      em.workspace_id,
+      em.project_id,
+      em.entity_id,
+      e.entity_type,
+      e.entity_key,
+      e.display_name,
+      em.mention_role,
+      em.mention_count,
+      em.relevance,
+      em.sentiment,
+      em.confidence,
+      em.context_excerpt,
+      a.id AS artifact_id,
+      a.title AS artifact_title,
+      a.canonical_url,
+      a.published_at,
+      a.captured_at,
+      sc.id AS source_connection_id,
+      sc.name AS source_connection_name,
+      sc.source_type_key,
+      ei.id AS evidence_item_id,
+      ei.evidence_type,
+      ei.excerpt AS evidence_excerpt
+    FROM research.entity_mentions em
+    JOIN research.entities e ON e.id = em.entity_id
+    JOIN research.artifacts a ON a.id = em.artifact_id
+    JOIN research.source_connections sc ON sc.id = a.source_connection_id
+    LEFT JOIN research.evidence_items ei ON ei.id = em.evidence_item_id;
+
+    GRANT SELECT, INSERT, UPDATE, DELETE ON research.entity_mentions,
+      research.entity_relationships, research.entity_relationship_evidence TO research_app;
+    GRANT SELECT, INSERT, UPDATE ON research.entity_mentions,
+      research.entity_relationships, research.entity_relationship_evidence TO research_ingest;
+    GRANT SELECT ON research.concept_source_backlinks TO research_app, research_ingest, research_readonly;
+
+    COMMIT;
+  004-concept-metrics.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.metric_definitions (
+      metric_key text NOT NULL,
+      version text NOT NULL,
+      name text NOT NULL,
+      description text,
+      value_type text NOT NULL DEFAULT 'number' CHECK (value_type IN ('number','integer','boolean','json')),
+      domain_pack_key text,
+      domain_pack_version text,
+      formula jsonb NOT NULL DEFAULT '{}'::jsonb,
+      default_window_kind text,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','deprecated')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (metric_key, version),
+      FOREIGN KEY (domain_pack_key, domain_pack_version)
+        REFERENCES research.domain_packs(domain_pack_key, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.metric_computations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      computation_key text NOT NULL,
+      window_kind text NOT NULL,
+      window_start timestamptz NOT NULL,
+      window_end timestamptz NOT NULL,
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','partial','failed','cancelled')),
+      processor_version_id uuid REFERENCES research.processor_versions(id),
+      input_watermark timestamptz,
+      inputs jsonb NOT NULL DEFAULT '{}'::jsonb,
+      results jsonb NOT NULL DEFAULT '{}'::jsonb,
+      started_at timestamptz,
+      finished_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (window_end > window_start),
+      UNIQUE (project_id, computation_key, window_kind, window_start, window_end)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.entity_metric_windows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      entity_id uuid NOT NULL REFERENCES research.entities(id) ON DELETE CASCADE,
+      window_kind text NOT NULL,
+      window_start timestamptz NOT NULL,
+      window_end timestamptz NOT NULL,
+      artifact_count bigint NOT NULL DEFAULT 0,
+      mention_count bigint NOT NULL DEFAULT 0,
+      distinct_source_count integer NOT NULL DEFAULT 0,
+      distinct_author_count integer NOT NULL DEFAULT 0,
+      complaint_count bigint NOT NULL DEFAULT 0,
+      feature_request_count bigint NOT NULL DEFAULT 0,
+      strength_count bigint NOT NULL DEFAULT 0,
+      workaround_count bigint NOT NULL DEFAULT 0,
+      average_sentiment numeric(8,7),
+      engagement_score numeric,
+      source_diversity_score numeric,
+      trend_velocity numeric,
+      importance_score numeric,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      computation_id uuid REFERENCES research.metric_computations(id) ON DELETE SET NULL,
+      computed_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (window_end > window_start),
+      UNIQUE (project_id, entity_id, window_kind, window_start, window_end)
+    );
+    CREATE INDEX IF NOT EXISTS entity_metric_windows_rank_idx
+      ON research.entity_metric_windows(project_id, window_end DESC, importance_score DESC);
+
+    CREATE TABLE IF NOT EXISTS research.relationship_metric_windows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      relationship_id uuid NOT NULL REFERENCES research.entity_relationships(id) ON DELETE CASCADE,
+      window_kind text NOT NULL,
+      window_start timestamptz NOT NULL,
+      window_end timestamptz NOT NULL,
+      evidence_count bigint NOT NULL DEFAULT 0,
+      distinct_source_count integer NOT NULL DEFAULT 0,
+      average_confidence numeric(5,4),
+      trend_velocity numeric,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      computation_id uuid REFERENCES research.metric_computations(id) ON DELETE SET NULL,
+      computed_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (window_end > window_start),
+      UNIQUE (relationship_id, window_kind, window_start, window_end)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.source_metric_windows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      source_connection_id uuid NOT NULL REFERENCES research.source_connections(id) ON DELETE CASCADE,
+      window_kind text NOT NULL,
+      window_start timestamptz NOT NULL,
+      window_end timestamptz NOT NULL,
+      run_count bigint NOT NULL DEFAULT 0,
+      successful_run_count bigint NOT NULL DEFAULT 0,
+      failed_run_count bigint NOT NULL DEFAULT 0,
+      artifact_count bigint NOT NULL DEFAULT 0,
+      duplicate_count bigint NOT NULL DEFAULT 0,
+      average_latency_ms numeric,
+      rate_limit_events bigint NOT NULL DEFAULT 0,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      computation_id uuid REFERENCES research.metric_computations(id) ON DELETE SET NULL,
+      computed_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (window_end > window_start),
+      UNIQUE (source_connection_id, project_id, window_kind, window_start, window_end)
+    );
+
+    CREATE OR REPLACE VIEW research.concept_popularity
+    WITH (security_invoker = true) AS
+    SELECT
+      emw.workspace_id,
+      emw.project_id,
+      emw.entity_id,
+      e.entity_type,
+      e.entity_key,
+      e.display_name,
+      emw.window_kind,
+      emw.window_start,
+      emw.window_end,
+      emw.artifact_count,
+      emw.mention_count,
+      emw.distinct_source_count,
+      emw.complaint_count,
+      emw.feature_request_count,
+      emw.strength_count,
+      emw.average_sentiment,
+      emw.source_diversity_score,
+      emw.trend_velocity,
+      emw.importance_score,
+      emw.metrics
+    FROM research.entity_metric_windows emw
+    JOIN research.entities e ON e.id = emw.entity_id;
+
+    INSERT INTO research.metric_definitions
+      (metric_key, version, name, description, domain_pack_key, domain_pack_version, formula, default_window_kind)
+    VALUES
+      ('mention-volume','1.0.0','Mention volume','Weighted concept mentions in a time window.','core','1.0.0','{"inputs":["entity_mentions.mention_count"]}'::jsonb,'day'),
+      ('source-diversity','1.0.0','Source diversity','Breadth of independent source connections supporting a concept.','core','1.0.0','{"inputs":["distinct_source_count"]}'::jsonb,'week'),
+      ('pain-intensity','1.0.0','Pain intensity','Complaint volume weighted by sentiment, engagement, and source diversity.','app-opportunity','1.0.0','{"inputs":["complaint_count","average_sentiment","engagement_score","source_diversity_score"]}'::jsonb,'week'),
+      ('feature-convergence','1.0.0','Feature convergence','Independent demand for the same requested capability.','app-opportunity','1.0.0','{"inputs":["feature_request_count","distinct_source_count"]}'::jsonb,'week'),
+      ('trend-velocity','1.0.0','Trend velocity','Change in normalized activity versus the preceding comparable window.','core','1.0.0','{"inputs":["mention_count","previous_mention_count"]}'::jsonb,'week')
+    ON CONFLICT (metric_key, version) DO UPDATE SET
+      name = EXCLUDED.name,
+      description = EXCLUDED.description,
+      formula = EXCLUDED.formula,
+      default_window_kind = EXCLUDED.default_window_kind;
+
+    GRANT SELECT ON research.metric_definitions TO research_app, research_ingest, research_readonly;
+    GRANT SELECT, INSERT, UPDATE ON research.metric_computations, research.entity_metric_windows,
+      research.relationship_metric_windows, research.source_metric_windows TO research_ingest;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON research.metric_computations, research.entity_metric_windows,
+      research.relationship_metric_windows, research.source_metric_windows TO research_app;
+    GRANT SELECT ON research.concept_popularity TO research_app, research_ingest, research_readonly;
+
+    COMMIT;
+  005-retrieval-and-questions.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE INDEX IF NOT EXISTS embeddings_model_scope_idx
+      ON research.embeddings(workspace_id, project_id, model_key, model_version, dimensions);
+
+    CREATE OR REPLACE FUNCTION research.cosine_similarity(left_values real[], right_values real[])
+    RETURNS double precision
+    LANGUAGE sql
+    IMMUTABLE
+    STRICT
+    PARALLEL SAFE
+    AS $$
+      SELECT CASE
+        WHEN sums.denominator = 0 THEN 0
+        ELSE sums.dot_product / sums.denominator
+      END
+      FROM (
+        SELECT
+          sum(l.value * r.value)::double precision AS dot_product,
+          (sqrt(sum(l.value * l.value)) * sqrt(sum(r.value * r.value)))::double precision AS denominator
+        FROM unnest(left_values) WITH ORDINALITY AS l(value, position)
+        JOIN unnest(right_values) WITH ORDINALITY AS r(value, position) USING (position)
+      ) sums;
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.search_embeddings(
+      p_workspace_id uuid,
+      p_project_id uuid,
+      p_query_embedding real[],
+      p_model_key text,
+      p_model_version text,
+      p_limit integer DEFAULT 20
+    )
+    RETURNS TABLE (
+      embedding_id uuid,
+      subject_type text,
+      subject_id uuid,
+      similarity double precision
+    )
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE
+    AS $$
+      SELECT
+        e.id,
+        e.subject_type,
+        e.subject_id,
+        research.cosine_similarity(e.embedding_values, p_query_embedding) AS similarity
+      FROM research.embeddings e
+      WHERE e.workspace_id = p_workspace_id
+        AND e.project_id = p_project_id
+        AND e.model_key = p_model_key
+        AND e.model_version = p_model_version
+        AND e.embedding_values IS NOT NULL
+        AND array_length(e.embedding_values, 1) = array_length(p_query_embedding, 1)
+      ORDER BY research.cosine_similarity(e.embedding_values, p_query_embedding) DESC
+      LIMIT LEAST(GREATEST(p_limit, 1), 200);
+    $$;
+
+    CREATE TABLE IF NOT EXISTS research.vector_search_profiles (
+      profile_key text PRIMARY KEY,
+      provider text NOT NULL,
+      index_type text NOT NULL,
+      enabled boolean NOT NULL DEFAULT false,
+      exact_search boolean NOT NULL DEFAULT false,
+      minimum_platform_version text,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      credential_ref text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.research_questions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      question_text text NOT NULL,
+      asked_by text,
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','retrieving','answering','answered','failed','cancelled')),
+      filters jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      answered_at timestamptz
+    );
+
+    CREATE TABLE IF NOT EXISTS research.retrieval_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      question_id uuid NOT NULL REFERENCES research.research_questions(id) ON DELETE CASCADE,
+      retrieval_method text NOT NULL CHECK (retrieval_method IN ('keyword','vector','graph','hybrid')),
+      query_terms jsonb NOT NULL DEFAULT '[]'::jsonb,
+      query_embedding real[],
+      embedding_model_key text,
+      embedding_model_version text,
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','partial','failed','cancelled')),
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      started_at timestamptz,
+      finished_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.retrieval_results (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      retrieval_run_id uuid NOT NULL REFERENCES research.retrieval_runs(id) ON DELETE CASCADE,
+      rank integer NOT NULL CHECK (rank > 0),
+      subject_type text NOT NULL,
+      subject_id uuid NOT NULL,
+      artifact_id uuid REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      evidence_item_id uuid REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      entity_id uuid REFERENCES research.entities(id) ON DELETE CASCADE,
+      keyword_score numeric,
+      vector_score numeric,
+      graph_score numeric,
+      combined_score numeric,
+      rationale text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (retrieval_run_id, rank)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.generated_answers (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      question_id uuid NOT NULL REFERENCES research.research_questions(id) ON DELETE CASCADE,
+      retrieval_run_id uuid NOT NULL REFERENCES research.retrieval_runs(id) ON DELETE CASCADE,
+      answer_version integer NOT NULL DEFAULT 1,
+      answer_text text NOT NULL,
+      model_ref text,
+      prompt_sha256 text,
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','ready','superseded','rejected')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (question_id, answer_version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.answer_citations (
+      answer_id uuid NOT NULL REFERENCES research.generated_answers(id) ON DELETE CASCADE,
+      evidence_item_id uuid NOT NULL REFERENCES research.evidence_items(id) ON DELETE CASCADE,
+      ordinal integer NOT NULL CHECK (ordinal > 0),
+      claim_text text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (answer_id, ordinal),
+      UNIQUE (answer_id, evidence_item_id)
+    );
+
+    INSERT INTO research.vector_search_profiles
+      (profile_key, provider, index_type, enabled, exact_search, minimum_platform_version, configuration, credential_ref)
+    VALUES
+      ('yugabyte-real-array-exact','yugabyte','sequential-cosine',true,true,NULL,'{"maximum_candidates":50000,"purpose":"correct starter retrieval before approximate indexing"}'::jsonb,NULL),
+      ('yugabyte-pgvector-ybhnsw','yugabyte-pgvector','ybhnsw',false,false,'2025.2.6.0','{"requires_extension":"vector","rebuild_indexes_during_upgrade":true}'::jsonb,NULL),
+      ('external-vector-service','external','provider-managed',false,false,NULL,'{"endpoint_required":true}'::jsonb,'secret/research-data-platform/vector-search')
+    ON CONFLICT (profile_key) DO UPDATE SET
+      provider = EXCLUDED.provider,
+      index_type = EXCLUDED.index_type,
+      exact_search = EXCLUDED.exact_search,
+      minimum_platform_version = EXCLUDED.minimum_platform_version,
+      configuration = EXCLUDED.configuration,
+      credential_ref = EXCLUDED.credential_ref,
+      updated_at = now();
+
+    GRANT EXECUTE ON FUNCTION research.cosine_similarity(real[], real[]) TO research_app, research_ingest, research_readonly;
+    GRANT EXECUTE ON FUNCTION research.search_embeddings(uuid, uuid, real[], text, text, integer) TO research_app, research_ingest, research_readonly;
+    GRANT SELECT ON research.vector_search_profiles TO research_app, research_ingest, research_readonly;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON research.research_questions, research.retrieval_runs,
+      research.retrieval_results, research.generated_answers, research.answer_citations TO research_app;
+    GRANT SELECT, INSERT, UPDATE ON research.research_questions, research.retrieval_runs,
+      research.retrieval_results, research.generated_answers, research.answer_citations TO research_ingest;
+
+    COMMIT;
+  002-processing-pipelines.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    ALTER TABLE research.collection_specs
+      ADD COLUMN IF NOT EXISTS schedule_type text NOT NULL DEFAULT 'manual',
+      ADD COLUMN IF NOT EXISTS schedule_expression text,
+      ADD COLUMN IF NOT EXISTS schedule_timezone text NOT NULL DEFAULT 'UTC',
+      ADD COLUMN IF NOT EXISTS next_run_at timestamptz,
+      ADD COLUMN IF NOT EXISTS jitter_seconds integer NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS max_concurrency integer NOT NULL DEFAULT 1,
+      ADD COLUMN IF NOT EXISTS original_content_policy text NOT NULL DEFAULT 'retain-normalized',
+      ADD COLUMN IF NOT EXISTS terms_reviewed_at timestamptz,
+      ADD COLUMN IF NOT EXISTS terms_version text;
+
+    CREATE TABLE IF NOT EXISTS research.processor_definitions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      processor_key text NOT NULL,
+      processor_type text NOT NULL CHECK (processor_type IN ('extractor','parser','summarizer','classifier','concept-extractor','entity-resolver','embedding','scorer','validator','custom')),
+      name text NOT NULL,
+      description text,
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','deprecated','disabled')),
+      configuration_schema jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS processor_definitions_global_key_unique
+      ON research.processor_definitions(processor_key) WHERE workspace_id IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS processor_definitions_workspace_key_unique
+      ON research.processor_definitions(workspace_id, processor_key) WHERE workspace_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS research.processor_versions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      processor_id uuid NOT NULL REFERENCES research.processor_definitions(id) ON DELETE CASCADE,
+      version text NOT NULL,
+      implementation_kind text NOT NULL CHECK (implementation_kind IN ('program','ai-model','composite','remote-service')),
+      implementation_ref text NOT NULL,
+      model_provider text,
+      model_name text,
+      prompt_template text,
+      prompt_sha256 text,
+      output_schema jsonb NOT NULL DEFAULT '{}'::jsonb,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      implementation_sha256 text,
+      active boolean NOT NULL DEFAULT false,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (processor_id, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.processing_pipelines (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      domain_pack_key text NOT NULL,
+      domain_pack_version text NOT NULL,
+      pipeline_key text NOT NULL,
+      version text NOT NULL,
+      name text NOT NULL,
+      description text,
+      status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active','deprecated','disabled')),
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      FOREIGN KEY (domain_pack_key, domain_pack_version)
+        REFERENCES research.domain_packs(domain_pack_key, version)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS processing_pipelines_scope_key_version_unique
+      ON research.processing_pipelines(workspace_id, COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid), pipeline_key, version);
+
+    CREATE TABLE IF NOT EXISTS research.pipeline_steps (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      pipeline_id uuid NOT NULL REFERENCES research.processing_pipelines(id) ON DELETE CASCADE,
+      step_order integer NOT NULL CHECK (step_order >= 0),
+      step_key text NOT NULL,
+      processor_version_id uuid NOT NULL REFERENCES research.processor_versions(id),
+      input_selector jsonb NOT NULL DEFAULT '{}'::jsonb,
+      output_key text NOT NULL,
+      configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+      required boolean NOT NULL DEFAULT true,
+      timeout_seconds integer NOT NULL DEFAULT 300 CHECK (timeout_seconds > 0),
+      retry_policy jsonb NOT NULL DEFAULT '{"maximum_attempts":3}'::jsonb,
+      UNIQUE (pipeline_id, step_order),
+      UNIQUE (pipeline_id, step_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.processing_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      artifact_id uuid NOT NULL REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      pipeline_id uuid NOT NULL REFERENCES research.processing_pipelines(id),
+      idempotency_key text NOT NULL,
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','partial','failed','cancelled')),
+      correlation_id uuid NOT NULL DEFAULT gen_random_uuid(),
+      requested_at timestamptz NOT NULL DEFAULT now(),
+      started_at timestamptz,
+      finished_at timestamptz,
+      input_sha256 text NOT NULL,
+      output_sha256 text,
+      metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+      error_summary text,
+      UNIQUE (artifact_id, pipeline_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS processing_runs_project_status_idx
+      ON research.processing_runs(project_id, status, requested_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research.processing_step_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      processing_run_id uuid NOT NULL REFERENCES research.processing_runs(id) ON DELETE CASCADE,
+      pipeline_step_id uuid NOT NULL REFERENCES research.pipeline_steps(id),
+      attempt integer NOT NULL DEFAULT 1 CHECK (attempt > 0),
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','skipped','failed','cancelled')),
+      started_at timestamptz,
+      finished_at timestamptz,
+      input_sha256 text,
+      output_sha256 text,
+      output_payload jsonb,
+      model_usage jsonb NOT NULL DEFAULT '{}'::jsonb,
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      error_class text,
+      error_message text,
+      UNIQUE (processing_run_id, pipeline_step_id, attempt)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.artifact_analyses (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      artifact_id uuid NOT NULL REFERENCES research.artifacts(id) ON DELETE CASCADE,
+      processing_run_id uuid NOT NULL REFERENCES research.processing_runs(id) ON DELETE CASCADE,
+      analysis_type text NOT NULL,
+      analysis_version text NOT NULL,
+      summary_text text,
+      result jsonb NOT NULL DEFAULT '{}'::jsonb,
+      confidence numeric(5,4) CHECK (confidence >= 0 AND confidence <= 1),
+      model_ref text,
+      content_sha256 text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (artifact_id, processing_run_id, analysis_type, analysis_version)
+    );
+    CREATE INDEX IF NOT EXISTS artifact_analyses_artifact_type_idx
+      ON research.artifact_analyses(artifact_id, analysis_type, created_at DESC);
+
+    INSERT INTO research.processor_definitions
+      (workspace_id, processor_key, processor_type, name, description, status, configuration_schema)
+    VALUES
+      (NULL, 'content-extractor', 'extractor', 'Content extractor', 'Converts source responses into normalized text and structured content.', 'active', '{"type":"object"}'::jsonb),
+      (NULL, 'ai-summarizer', 'summarizer', 'AI summarizer', 'Produces a versioned evidence-grounded summary.', 'active', '{"type":"object","properties":{"maximum_tokens":{"type":"integer"}}}'::jsonb),
+      (NULL, 'concept-extractor', 'concept-extractor', 'Concept extractor', 'Extracts canonical concepts, roles, context, and confidence.', 'active', '{"type":"object"}'::jsonb),
+      (NULL, 'feedback-classifier', 'classifier', 'Feedback classifier', 'Classifies complaints, requests, strengths, workarounds, and willingness to pay.', 'active', '{"type":"object"}'::jsonb),
+      (NULL, 'embedding-generator', 'embedding', 'Embedding generator', 'Generates provider-neutral semantic vectors.', 'active', '{"type":"object","properties":{"dimensions":{"type":"integer"}}}'::jsonb)
+    ON CONFLICT DO NOTHING;
+
+    INSERT INTO research.processor_versions
+      (processor_id, version, implementation_kind, implementation_ref, model_provider,
+       model_name, output_schema, configuration, implementation_sha256, active)
+    SELECT
+      pd.id, seed.version, seed.implementation_kind, seed.implementation_ref,
+      seed.model_provider, seed.model_name, seed.output_schema, seed.configuration,
+      seed.implementation_sha256, true
+    FROM research.processor_definitions pd
+    JOIN (VALUES
+      ('content-extractor','1.0.0','program','builtin://content-extractor/1.0.0',NULL,NULL,'{"type":"object"}'::jsonb,'{}'::jsonb,'builtin-content-extractor-1.0.0'),
+      ('ai-summarizer','1.0.0','ai-model','ollama://configured-summary-model', 'ollama',NULL,'{"type":"object","required":["summary"]}'::jsonb,'{"deterministic_fallback":true}'::jsonb,'builtin-ai-summarizer-1.0.0'),
+      ('concept-extractor','1.0.0','program','builtin://concept-extractor/1.0.0',NULL,NULL,'{"type":"array"}'::jsonb,'{"maximum_concepts":15}'::jsonb,'builtin-concept-extractor-1.0.0'),
+      ('feedback-classifier','1.0.0','program','builtin://feedback-classifier/1.0.0',NULL,NULL,'{"type":"array"}'::jsonb,'{"multi_label":true}'::jsonb,'builtin-feedback-classifier-1.0.0'),
+      ('embedding-generator','1.0.0','ai-model','ollama://configured-embedding-model','ollama',NULL,'{"type":"array","items":{"type":"number"}}'::jsonb,'{"optional":true}'::jsonb,'builtin-embedding-generator-1.0.0')
+    ) AS seed(processor_key, version, implementation_kind, implementation_ref, model_provider,
+              model_name, output_schema, configuration, implementation_sha256)
+      ON seed.processor_key = pd.processor_key AND pd.workspace_id IS NULL
+    ON CONFLICT (processor_id, version) DO UPDATE SET
+      implementation_kind = EXCLUDED.implementation_kind,
+      implementation_ref = EXCLUDED.implementation_ref,
+      model_provider = EXCLUDED.model_provider,
+      model_name = EXCLUDED.model_name,
+      output_schema = EXCLUDED.output_schema,
+      configuration = EXCLUDED.configuration,
+      implementation_sha256 = EXCLUDED.implementation_sha256,
+      active = EXCLUDED.active;
+
+    GRANT SELECT ON research.processor_definitions, research.processor_versions TO research_ingest;
+    GRANT SELECT, INSERT, UPDATE ON research.processing_pipelines, research.pipeline_steps,
+      research.processing_runs, research.processing_step_runs, research.artifact_analyses
+    TO research_ingest;
+
+    COMMIT;
+  006-workspace-isolation.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE OR REPLACE FUNCTION research.current_workspace_id()
+    RETURNS uuid
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE
+    AS $$
+      SELECT NULLIF(current_setting('research.workspace_id', true), '')::uuid;
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.workspace_allowed(candidate_workspace_id uuid)
+    RETURNS boolean
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE
+    AS $$
+      SELECT candidate_workspace_id IS NOT NULL
+        AND candidate_workspace_id = research.current_workspace_id();
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.list_ingestion_workspaces()
+    RETURNS TABLE (workspace_id uuid)
+    LANGUAGE sql
+    STABLE
+    SECURITY DEFINER
+    SET search_path = pg_catalog, research
+    AS $$
+      SELECT id FROM research.workspaces WHERE status = 'active' ORDER BY id;
+    $$;
+    REVOKE ALL ON FUNCTION research.list_ingestion_workspaces() FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.list_ingestion_workspaces() TO research_ingest;
+
+    DO $$
+    DECLARE
+      item record;
+    BEGIN
+      FOR item IN
+        SELECT * FROM (VALUES
+          ('workspaces', 'id'),
+          ('workspace_principals', 'workspace_id'),
+          ('projects', 'workspace_id'),
+          ('source_connections', 'workspace_id'),
+          ('collection_runs', 'workspace_id'),
+          ('artifacts', 'workspace_id'),
+          ('entities', 'workspace_id'),
+          ('evidence_items', 'workspace_id'),
+          ('observations', 'workspace_id'),
+          ('embeddings', 'workspace_id'),
+          ('clusters', 'workspace_id'),
+          ('features', 'workspace_id'),
+          ('signals', 'workspace_id'),
+          ('findings', 'workspace_id'),
+          ('decisions', 'workspace_id'),
+          ('evaluations', 'workspace_id'),
+          ('watchlists', 'workspace_id'),
+          ('alert_rules', 'workspace_id'),
+          ('reports', 'workspace_id'),
+          ('outbox_events', 'workspace_id'),
+          ('processing_failures', 'workspace_id'),
+          ('processing_pipelines', 'workspace_id'),
+          ('processing_runs', 'workspace_id'),
+          ('artifact_analyses', 'workspace_id'),
+          ('entity_mentions', 'workspace_id'),
+          ('entity_relationships', 'workspace_id'),
+          ('metric_computations', 'workspace_id'),
+          ('entity_metric_windows', 'workspace_id'),
+          ('relationship_metric_windows', 'workspace_id'),
+          ('source_metric_windows', 'workspace_id'),
+          ('research_questions', 'workspace_id')
+        ) AS scoped(table_name, workspace_column)
+      LOOP
+        EXECUTE format('ALTER TABLE research.%I ENABLE ROW LEVEL SECURITY', item.table_name);
+        EXECUTE format('DROP POLICY IF EXISTS workspace_isolation ON research.%I', item.table_name);
+        EXECUTE format(
+          'CREATE POLICY workspace_isolation ON research.%I USING (research.workspace_allowed(%I)) WITH CHECK (research.workspace_allowed(%I))',
+          item.table_name, item.workspace_column, item.workspace_column
+        );
+      END LOOP;
+    END;
+    $$;
+
+    ALTER TABLE research.project_domain_packs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.project_domain_packs;
+    CREATE POLICY workspace_isolation ON research.project_domain_packs
+      USING (EXISTS (
+        SELECT 1 FROM research.projects p
+        WHERE p.id = project_domain_packs.project_id
+          AND research.workspace_allowed(p.workspace_id)
+      ))
+      WITH CHECK (EXISTS (
+        SELECT 1 FROM research.projects p
+        WHERE p.id = project_domain_packs.project_id
+          AND research.workspace_allowed(p.workspace_id)
+      ));
+
+    ALTER TABLE research.search_queries ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.search_queries;
+    CREATE POLICY workspace_isolation ON research.search_queries
+      USING (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = search_queries.project_id AND research.workspace_allowed(p.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = search_queries.project_id AND research.workspace_allowed(p.workspace_id)));
+
+    ALTER TABLE research.collection_specs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.collection_specs;
+    CREATE POLICY workspace_isolation ON research.collection_specs
+      USING (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = collection_specs.project_id AND research.workspace_allowed(p.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = collection_specs.project_id AND research.workspace_allowed(p.workspace_id)));
+
+    ALTER TABLE research.ingestion_cursors ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.ingestion_cursors;
+    CREATE POLICY workspace_isolation ON research.ingestion_cursors
+      USING (EXISTS (
+        SELECT 1 FROM research.collection_specs cs JOIN research.projects p ON p.id = cs.project_id
+        WHERE cs.id = ingestion_cursors.collection_spec_id AND research.workspace_allowed(p.workspace_id)
+      ))
+      WITH CHECK (EXISTS (
+        SELECT 1 FROM research.collection_specs cs JOIN research.projects p ON p.id = cs.project_id
+        WHERE cs.id = ingestion_cursors.collection_spec_id AND research.workspace_allowed(p.workspace_id)
+      ));
+
+    ALTER TABLE research.entity_aliases ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.entity_aliases;
+    CREATE POLICY workspace_isolation ON research.entity_aliases
+      USING (EXISTS (SELECT 1 FROM research.entities e WHERE e.id = entity_aliases.entity_id AND research.workspace_allowed(e.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.entities e WHERE e.id = entity_aliases.entity_id AND research.workspace_allowed(e.workspace_id)));
+
+    ALTER TABLE research.artifact_entities ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.artifact_entities;
+    CREATE POLICY workspace_isolation ON research.artifact_entities
+      USING (EXISTS (SELECT 1 FROM research.artifacts a WHERE a.id = artifact_entities.artifact_id AND research.workspace_allowed(a.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.artifacts a WHERE a.id = artifact_entities.artifact_id AND research.workspace_allowed(a.workspace_id)));
+
+    ALTER TABLE research.observation_evidence ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.observation_evidence;
+    CREATE POLICY workspace_isolation ON research.observation_evidence
+      USING (EXISTS (SELECT 1 FROM research.observations o WHERE o.id = observation_evidence.observation_id AND research.workspace_allowed(o.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.observations o WHERE o.id = observation_evidence.observation_id AND research.workspace_allowed(o.workspace_id)));
+
+    ALTER TABLE research.cluster_observations ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.cluster_observations;
+    CREATE POLICY workspace_isolation ON research.cluster_observations
+      USING (EXISTS (SELECT 1 FROM research.clusters c WHERE c.id = cluster_observations.cluster_id AND research.workspace_allowed(c.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.clusters c WHERE c.id = cluster_observations.cluster_id AND research.workspace_allowed(c.workspace_id)));
+
+    ALTER TABLE research.finding_evidence ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.finding_evidence;
+    CREATE POLICY workspace_isolation ON research.finding_evidence
+      USING (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_evidence.finding_id AND research.workspace_allowed(f.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_evidence.finding_id AND research.workspace_allowed(f.workspace_id)));
+
+    ALTER TABLE research.finding_signals ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.finding_signals;
+    CREATE POLICY workspace_isolation ON research.finding_signals
+      USING (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_signals.finding_id AND research.workspace_allowed(f.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_signals.finding_id AND research.workspace_allowed(f.workspace_id)));
+
+    ALTER TABLE research.finding_scores ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.finding_scores;
+    CREATE POLICY workspace_isolation ON research.finding_scores
+      USING (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_scores.finding_id AND research.workspace_allowed(f.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.findings f WHERE f.id = finding_scores.finding_id AND research.workspace_allowed(f.workspace_id)));
+
+    ALTER TABLE research.watchlist_items ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.watchlist_items;
+    CREATE POLICY workspace_isolation ON research.watchlist_items
+      USING (EXISTS (SELECT 1 FROM research.watchlists w WHERE w.id = watchlist_items.watchlist_id AND research.workspace_allowed(w.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.watchlists w WHERE w.id = watchlist_items.watchlist_id AND research.workspace_allowed(w.workspace_id)));
+
+    ALTER TABLE research.alerts ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.alerts;
+    CREATE POLICY workspace_isolation ON research.alerts
+      USING (EXISTS (SELECT 1 FROM research.alert_rules ar WHERE ar.id = alerts.alert_rule_id AND research.workspace_allowed(ar.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.alert_rules ar WHERE ar.id = alerts.alert_rule_id AND research.workspace_allowed(ar.workspace_id)));
+
+    ALTER TABLE research.report_versions ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.report_versions;
+    CREATE POLICY workspace_isolation ON research.report_versions
+      USING (EXISTS (SELECT 1 FROM research.reports r WHERE r.id = report_versions.report_id AND research.workspace_allowed(r.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.reports r WHERE r.id = report_versions.report_id AND research.workspace_allowed(r.workspace_id)));
+
+    ALTER TABLE research.software_products ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.software_products;
+    CREATE POLICY workspace_isolation ON research.software_products
+      USING (EXISTS (SELECT 1 FROM research.entities e WHERE e.id = software_products.entity_id AND research.workspace_allowed(e.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.entities e WHERE e.id = software_products.entity_id AND research.workspace_allowed(e.workspace_id)));
+
+    ALTER TABLE research.software_listings ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.software_listings;
+    CREATE POLICY workspace_isolation ON research.software_listings
+      USING (EXISTS (
+        SELECT 1 FROM research.software_products sp JOIN research.entities e ON e.id = sp.entity_id
+        WHERE sp.entity_id = software_listings.product_entity_id AND research.workspace_allowed(e.workspace_id)
+      ))
+      WITH CHECK (EXISTS (
+        SELECT 1 FROM research.software_products sp JOIN research.entities e ON e.id = sp.entity_id
+        WHERE sp.entity_id = software_listings.product_entity_id AND research.workspace_allowed(e.workspace_id)
+      ));
+
+    ALTER TABLE research.software_feedback ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.software_feedback;
+    CREATE POLICY workspace_isolation ON research.software_feedback
+      USING (EXISTS (SELECT 1 FROM research.evidence_items ei WHERE ei.id = software_feedback.evidence_item_id AND research.workspace_allowed(ei.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.evidence_items ei WHERE ei.id = software_feedback.evidence_item_id AND research.workspace_allowed(ei.workspace_id)));
+
+    ALTER TABLE research.competitor_relationships ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.competitor_relationships;
+    CREATE POLICY workspace_isolation ON research.competitor_relationships
+      USING (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = competitor_relationships.project_id AND research.workspace_allowed(p.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.projects p WHERE p.id = competitor_relationships.project_id AND research.workspace_allowed(p.workspace_id)));
+
+    ALTER TABLE research.processor_definitions ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.processor_definitions;
+    CREATE POLICY workspace_isolation ON research.processor_definitions
+      FOR SELECT USING (workspace_id IS NULL OR research.workspace_allowed(workspace_id));
+    REVOKE INSERT, UPDATE, DELETE ON research.processor_definitions, research.processor_versions
+      FROM research_app, research_ingest;
+    GRANT SELECT ON research.processor_definitions, research.processor_versions
+      TO research_app, research_ingest, research_readonly;
+
+    ALTER TABLE research.processor_versions ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.processor_versions;
+    CREATE POLICY workspace_isolation ON research.processor_versions
+      FOR SELECT USING (EXISTS (
+        SELECT 1 FROM research.processor_definitions pd
+        WHERE pd.id = processor_versions.processor_id
+          AND (pd.workspace_id IS NULL OR research.workspace_allowed(pd.workspace_id))
+      ));
+
+    ALTER TABLE research.pipeline_steps ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.pipeline_steps;
+    CREATE POLICY workspace_isolation ON research.pipeline_steps
+      USING (EXISTS (SELECT 1 FROM research.processing_pipelines pp WHERE pp.id = pipeline_steps.pipeline_id AND research.workspace_allowed(pp.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.processing_pipelines pp WHERE pp.id = pipeline_steps.pipeline_id AND research.workspace_allowed(pp.workspace_id)));
+
+    ALTER TABLE research.processing_step_runs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.processing_step_runs;
+    CREATE POLICY workspace_isolation ON research.processing_step_runs
+      USING (EXISTS (SELECT 1 FROM research.processing_runs pr WHERE pr.id = processing_step_runs.processing_run_id AND research.workspace_allowed(pr.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.processing_runs pr WHERE pr.id = processing_step_runs.processing_run_id AND research.workspace_allowed(pr.workspace_id)));
+
+    ALTER TABLE research.entity_relationship_evidence ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.entity_relationship_evidence;
+    CREATE POLICY workspace_isolation ON research.entity_relationship_evidence
+      USING (EXISTS (SELECT 1 FROM research.entity_relationships er WHERE er.id = entity_relationship_evidence.relationship_id AND research.workspace_allowed(er.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.entity_relationships er WHERE er.id = entity_relationship_evidence.relationship_id AND research.workspace_allowed(er.workspace_id)));
+
+    ALTER TABLE research.retrieval_runs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.retrieval_runs;
+    CREATE POLICY workspace_isolation ON research.retrieval_runs
+      USING (EXISTS (SELECT 1 FROM research.research_questions rq WHERE rq.id = retrieval_runs.question_id AND research.workspace_allowed(rq.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.research_questions rq WHERE rq.id = retrieval_runs.question_id AND research.workspace_allowed(rq.workspace_id)));
+
+    ALTER TABLE research.retrieval_results ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.retrieval_results;
+    CREATE POLICY workspace_isolation ON research.retrieval_results
+      USING (EXISTS (
+        SELECT 1 FROM research.retrieval_runs rr JOIN research.research_questions rq ON rq.id = rr.question_id
+        WHERE rr.id = retrieval_results.retrieval_run_id AND research.workspace_allowed(rq.workspace_id)
+      ))
+      WITH CHECK (EXISTS (
+        SELECT 1 FROM research.retrieval_runs rr JOIN research.research_questions rq ON rq.id = rr.question_id
+        WHERE rr.id = retrieval_results.retrieval_run_id AND research.workspace_allowed(rq.workspace_id)
+      ));
+
+    ALTER TABLE research.generated_answers ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.generated_answers;
+    CREATE POLICY workspace_isolation ON research.generated_answers
+      USING (EXISTS (SELECT 1 FROM research.research_questions rq WHERE rq.id = generated_answers.question_id AND research.workspace_allowed(rq.workspace_id)))
+      WITH CHECK (EXISTS (SELECT 1 FROM research.research_questions rq WHERE rq.id = generated_answers.question_id AND research.workspace_allowed(rq.workspace_id)));
+
+    ALTER TABLE research.answer_citations ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.answer_citations;
+    CREATE POLICY workspace_isolation ON research.answer_citations
+      USING (EXISTS (
+        SELECT 1 FROM research.generated_answers ga JOIN research.research_questions rq ON rq.id = ga.question_id
+        WHERE ga.id = answer_citations.answer_id AND research.workspace_allowed(rq.workspace_id)
+      ))
+      WITH CHECK (EXISTS (
+        SELECT 1 FROM research.generated_answers ga JOIN research.research_questions rq ON rq.id = ga.question_id
+        WHERE ga.id = answer_citations.answer_id AND research.workspace_allowed(rq.workspace_id)
+      ));
+
+    CREATE OR REPLACE VIEW research.opportunity_feed
+    WITH (security_invoker = true) AS
+    SELECT
+      f.id, f.workspace_id, f.project_id, p.name AS project_name, f.finding_type,
+      f.title, f.thesis, f.status, f.priority, f.current_score, f.score_version,
+      f.evidence_count, f.metrics, f.first_seen_at, f.last_seen_at, f.updated_at
+    FROM research.findings f
+    JOIN research.projects p ON p.id = f.project_id
+    WHERE f.status <> 'archived';
+
+    CREATE OR REPLACE VIEW research.source_health
+    WITH (security_invoker = true) AS
+    SELECT
+      sc.id, sc.workspace_id, sc.source_type_key, st.name AS source_name,
+      sc.connection_key, sc.name AS connection_name, sc.status, sc.last_health_at,
+      sc.last_health_status, max(cr.finished_at) AS last_collection_at,
+      count(cr.id) FILTER (WHERE cr.status = 'failed') AS failed_runs
+    FROM research.source_connections sc
+    JOIN research.source_types st ON st.source_type_key = sc.source_type_key
+    LEFT JOIN research.collection_specs cs ON cs.source_connection_id = sc.id
+    LEFT JOIN research.collection_runs cr ON cr.collection_spec_id = cs.id
+    GROUP BY sc.id, sc.workspace_id, sc.source_type_key, st.name, sc.connection_key,
+             sc.name, sc.status, sc.last_health_at, sc.last_health_status;
+
+    GRANT EXECUTE ON FUNCTION research.current_workspace_id(), research.workspace_allowed(uuid)
+      TO research_app, research_ingest, research_readonly;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-10.1', 'Versioned processing, concept graph, metrics, retrieval, and workspace isolation')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+

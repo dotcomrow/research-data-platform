@@ -1,0 +1,165 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-kafka-topics
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: kafka-topics
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  topics.tsv: |
+    research.collection.commands.v1	6	604800000	delete	3600000
+    research.collection.events.v1	6	604800000	delete	3600000
+    research.artifact.ingested.v1	6	604800000	delete	3600000
+    research.processing.commands.v1	6	604800000	delete	3600000
+    research.processing.events.v1	6	604800000	delete	3600000
+    research.observation.extracted.v1	6	604800000	delete	3600000
+    research.embedding.commands.v1	6	604800000	delete	3600000
+    research.signal.computed.v1	6	604800000	delete	3600000
+    research.metrics.computed.v1	6	604800000	delete	3600000
+    research.finding.scored.v1	6	604800000	delete	3600000
+    research.question.commands.v1	3	604800000	delete	3600000
+    research.answer.generated.v1	3	604800000	delete	3600000
+    research.alert.commands.v1	3	604800000	delete	3600000
+    research.report.commands.v1	3	604800000	delete	3600000
+    research.entity.state.v1	6	604800000	compact,delete	3600000
+    research.finding.state.v1	6	604800000	compact,delete	3600000
+    research.events.dlq.v1	3	604800000	delete	3600000
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: research-kafka-topic-setup
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: kafka-topics
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+    argocd.argoproj.io/sync-options: Replace=true,Force=true
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: research-data-platform
+        app.kubernetes.io/component: kafka-topics
+      annotations:
+        linkerd.io/inject: "disabled"
+    spec:
+      restartPolicy: Never
+      serviceAccountName: research-kafka-setup
+      containers:
+        - name: reconcile-topics
+          image: apache/kafka:3.9.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: KAFKA_BOOTSTRAP_SERVERS, value: "kafka.kafka.svc.internal.lan:9092" }
+            - { name: KAFKA_SECURITY_PROTOCOL, value: "SASL_PLAINTEXT" }
+            - { name: KAFKA_SASL_MECHANISM, value: "SCRAM-SHA-256" }
+            - { name: KAFKA_REPLICATION_FACTOR, value: "3" }
+            - { name: KAFKA_MIN_INSYNC_REPLICAS, value: "2" }
+            - { name: KAFKA_CONNECTION_TIMEOUT_SECONDS, value: "1500" }
+            - { name: KAFKA_RETRY_INTERVAL_SECONDS, value: "5" }
+            - name: KAFKA_SASL_USERNAME
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_USERNAME } }
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_PASSWORD } }
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+
+              CLIENT_CONFIG=/tmp/kafka-client.properties
+              cat > "$CLIENT_CONFIG" <<EOF
+              security.protocol=${KAFKA_SECURITY_PROTOCOL}
+              sasl.mechanism=${KAFKA_SASL_MECHANISM}
+              sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="${KAFKA_SASL_USERNAME}" password="${KAFKA_SASL_PASSWORD}";
+              EOF
+              chmod 600 "$CLIENT_CONFIG"
+
+              deadline=$(( $(date +%s) + KAFKA_CONNECTION_TIMEOUT_SECONDS ))
+              KAFKA_ACTIVE_BOOTSTRAP=""
+              while [[ -z "$KAFKA_ACTIVE_BOOTSTRAP" ]]; do
+                IFS=',' read -r -a servers <<< "$KAFKA_BOOTSTRAP_SERVERS"
+                for candidate in "${servers[@]}"; do
+                  candidate="$(echo "$candidate" | xargs)"
+                  host="${candidate%:*}"
+                  port="${candidate##*:}"
+                  if [[ -n "$host" && "$host" != "$port" ]] && timeout 2 bash -lc "cat < /dev/null > /dev/tcp/${host}/${port}" 2>/dev/null; then
+                    KAFKA_ACTIVE_BOOTSTRAP="$candidate"
+                    break
+                  fi
+                done
+                if (( $(date +%s) >= deadline )); then
+                  echo "Timed out waiting for Kafka endpoints ${KAFKA_BOOTSTRAP_SERVERS}" >&2
+                  exit 1
+                fi
+                [[ -n "$KAFKA_ACTIVE_BOOTSTRAP" ]] || sleep "$KAFKA_RETRY_INTERVAL_SECONDS"
+              done
+
+              kafka_cli() {
+                script="$1"
+                shift
+                "/opt/kafka/bin/${script}" --bootstrap-server "$KAFKA_ACTIVE_BOOTSTRAP" \
+                  --command-config "$CLIENT_CONFIG" "$@"
+              }
+
+              auth_output=""
+              until auth_output="$(kafka_cli kafka-broker-api-versions.sh 2>&1)"; do
+                if (( $(date +%s) >= deadline )); then
+                  echo "Research Kafka principal was not reconciled before the deadline" >&2
+                  printf '%s\n' "$auth_output" >&2
+                  exit 1
+                fi
+                echo "Waiting for the central Kafka security reconciler..."
+                sleep "$KAFKA_RETRY_INTERVAL_SECONDS"
+              done
+
+              topic_exists() {
+                kafka_cli kafka-topics.sh --list | grep -Fxq "$1"
+              }
+
+              while IFS=$'\t' read -r topic partitions retention_ms cleanup_policy segment_ms; do
+                [[ -n "$topic" ]] || continue
+                if ! topic_exists "$topic"; then
+                  kafka_cli kafka-topics.sh --create \
+                    --topic "$topic" \
+                    --partitions "$partitions" \
+                    --replication-factor "$KAFKA_REPLICATION_FACTOR" \
+                    --config "min.insync.replicas=${KAFKA_MIN_INSYNC_REPLICAS}" \
+                    --config "retention.ms=${retention_ms}" \
+                    --config "segment.ms=${segment_ms}" \
+                    --config "cleanup.policy=${cleanup_policy}"
+                fi
+
+                current_partitions="$(kafka_cli kafka-topics.sh --describe --topic "$topic" | sed -n 's/.*PartitionCount: \([0-9][0-9]*\).*/\1/p' | head -n1)"
+                if [[ -n "$current_partitions" && "$current_partitions" -lt "$partitions" ]]; then
+                  kafka_cli kafka-topics.sh --alter --topic "$topic" --partitions "$partitions"
+                fi
+
+                cleanup_config="$cleanup_policy"
+                if [[ "$cleanup_policy" == *,* ]]; then
+                  cleanup_config="[${cleanup_policy}]"
+                fi
+                kafka_cli kafka-configs.sh --alter --entity-type topics --entity-name "$topic" \
+                  --add-config "min.insync.replicas=${KAFKA_MIN_INSYNC_REPLICAS},retention.ms=${retention_ms},segment.ms=${segment_ms},cleanup.policy=${cleanup_config}"
+                kafka_cli kafka-topics.sh --describe --topic "$topic"
+              done < /config/topics.tsv
+
+              echo "Research Kafka topics are reconciled"
+          volumeMounts:
+            - { name: topic-config, mountPath: /config, readOnly: true }
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+      volumes:
+        - name: topic-config
+          configMap:
+            name: research-kafka-topics
+

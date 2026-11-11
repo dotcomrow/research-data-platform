@@ -1,0 +1,206 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: research-data-platform-bootstrap
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: bootstrap
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: Replace=true,Force=true
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: research-data-platform
+        app.kubernetes.io/component: bootstrap
+      annotations:
+        linkerd.io/inject: "disabled"
+    spec:
+      restartPolicy: Never
+      serviceAccountName: default
+      volumes:
+        - name: vault-root-token
+          secret:
+            secretName: vault-root-token
+      containers:
+        - name: bootstrap
+          image: hashicorp/vault:1.15.4
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: VAULT_ADDR, value: "http://vault.vault.svc.cluster.local:8200" }
+            - { name: PGHOST, value: "yb-tserver-service.yugabyte.svc.cluster.local" }
+            - { name: PGPORT, value: "5433" }
+            - { name: ADMIN_DATABASE, value: "yugabyte" }
+            - { name: RESEARCH_DATABASE, value: "research" }
+            - { name: VAULTADMIN_USER, value: "vaultadmin" }
+            - { name: VAULTADMIN_KV_PATH, value: "secret/vaultadmin" }
+            - { name: DATABASE_KV_PATH, value: "secret/research-data-platform/database" }
+            - { name: KAFKA_PRINCIPAL_BASE, value: "secret/kafka-scram-user-research-data-platform" }
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              apk add --no-cache postgresql15-client jq netcat-openbsd openssl >/dev/null
+
+              if [ -s /vault-token/VAULT_TOKEN ]; then
+                export VAULT_TOKEN="$(cat /vault-token/VAULT_TOKEN)"
+              elif [ -s /vault-token/token ]; then
+                export VAULT_TOKEN="$(cat /vault-token/token)"
+              else
+                echo "Vault root-token file is unavailable" >&2
+                exit 1
+              fi
+
+              until vault status >/dev/null 2>&1; do
+                echo "Waiting for Vault..."
+                sleep 3
+              done
+
+              until nc -z -w2 "$PGHOST" "$PGPORT"; do
+                echo "Waiting for Yugabyte at ${PGHOST}:${PGPORT}..."
+                sleep 3
+              done
+
+              if ! vault kv get -format=json "$DATABASE_KV_PATH" >/dev/null 2>&1; then
+                vault kv put "$DATABASE_KV_PATH" initialized=true >/dev/null
+                echo "Initialized ${DATABASE_KV_PATH}"
+              fi
+
+              ensure_database_field() {
+                field="$1"
+                value="$(vault kv get -field="$field" "$DATABASE_KV_PATH" 2>/dev/null || true)"
+                if [ -z "$value" ]; then
+                  value="$(openssl rand -hex 32)"
+                  vault kv patch "$DATABASE_KV_PATH" "$field=$value" >/dev/null
+                  echo "Generated durable database field ${field}" >&2
+                else
+                  echo "Preserving durable database field ${field}" >&2
+                fi
+                printf '%s' "$value"
+              }
+
+              ensure_kv_value() {
+                path="$1"
+                desired="$2"
+                current="$(vault kv get -field=value "$path" 2>/dev/null || true)"
+                if [ "$current" != "$desired" ]; then
+                  vault kv put "$path" value="$desired" >/dev/null
+                  echo "Reconciled Vault declaration ${path}"
+                else
+                  echo "Preserving Vault declaration ${path}"
+                fi
+              }
+
+              ensure_generated_kv_value() {
+                path="$1"
+                current="$(vault kv get -field=value "$path" 2>/dev/null || true)"
+                if [ -z "$current" ]; then
+                  current="$(openssl rand -hex 32)"
+                  vault kv put "$path" value="$current" >/dev/null
+                  echo "Generated durable Vault value ${path}"
+                else
+                  echo "Preserving durable Vault value ${path}"
+                fi
+              }
+
+              OWNER_PASSWORD="$(ensure_database_field owner_password)"
+              APP_PASSWORD="$(ensure_database_field app_password)"
+              INGEST_PASSWORD="$(ensure_database_field ingest_password)"
+              READONLY_PASSWORD="$(ensure_database_field readonly_password)"
+
+              vault kv patch "$DATABASE_KV_PATH" \
+                database="$RESEARCH_DATABASE" \
+                host="$PGHOST" \
+                port="$PGPORT" \
+                sslmode="disable" \
+                owner_username="research_owner" \
+                app_username="research_app" \
+                ingest_username="research_ingest" \
+                readonly_username="research_readonly" >/dev/null
+
+              VAULTADMIN_PASSWORD="$(vault kv get -field=value "$VAULTADMIN_KV_PATH")"
+              if [ -z "$VAULTADMIN_PASSWORD" ]; then
+                echo "Missing ${VAULTADMIN_KV_PATH}#value" >&2
+                exit 1
+              fi
+              export PGPASSWORD="$VAULTADMIN_PASSWORD"
+
+              psql_admin() {
+                psql -X -v ON_ERROR_STOP=1 -h "$PGHOST" -p "$PGPORT" \
+                  -U "$VAULTADMIN_USER" -d "$ADMIN_DATABASE" "$@"
+              }
+
+              ensure_role() {
+                role="$1"
+                password="$2"
+                connection_limit="$3"
+                if psql_admin -Atc "SELECT 1 FROM pg_roles WHERE rolname='${role}'" | grep -qx 1; then
+                  psql_admin -c "ALTER ROLE ${role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT ${connection_limit} PASSWORD '${password}';"
+                else
+                  psql_admin -c "CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT ${connection_limit} PASSWORD '${password}';"
+                fi
+                psql_admin -c "ALTER ROLE ${role} SET statement_timeout='60s'; ALTER ROLE ${role} SET lock_timeout='10s'; ALTER ROLE ${role} SET idle_in_transaction_session_timeout='60s';"
+              }
+
+              ensure_role research_owner "$OWNER_PASSWORD" 10
+              ensure_role research_app "$APP_PASSWORD" 40
+              ensure_role research_ingest "$INGEST_PASSWORD" 60
+              ensure_role research_readonly "$READONLY_PASSWORD" 20
+
+              if ! psql_admin -Atc "SELECT 1 FROM pg_database WHERE datname='${RESEARCH_DATABASE}'" | grep -qx 1; then
+                createdb -h "$PGHOST" -p "$PGPORT" -U "$VAULTADMIN_USER" \
+                  -O research_owner -E UTF8 "$RESEARCH_DATABASE"
+                echo "Created database ${RESEARCH_DATABASE}"
+              else
+                echo "Database ${RESEARCH_DATABASE} already exists"
+              fi
+              psql_admin -c "ALTER DATABASE ${RESEARCH_DATABASE} OWNER TO research_owner;"
+              psql_admin -c "REVOKE ALL ON DATABASE ${RESEARCH_DATABASE} FROM PUBLIC; GRANT CONNECT ON DATABASE ${RESEARCH_DATABASE} TO research_owner, research_app, research_ingest, research_readonly;"
+              psql_admin -c "ALTER ROLE research_owner SET search_path TO research, public; ALTER ROLE research_app SET search_path TO research, public; ALTER ROLE research_ingest SET search_path TO research, public; ALTER ROLE research_readonly SET search_path TO research, public;"
+
+              ensure_kv_value "$KAFKA_PRINCIPAL_BASE" "research-data-platform"
+              ensure_generated_kv_value "${KAFKA_PRINCIPAL_BASE}-password"
+              ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-topic-all" "research.collection.commands.v1,research.collection.events.v1,research.artifact.ingested.v1,research.processing.commands.v1,research.processing.events.v1,research.observation.extracted.v1,research.embedding.commands.v1,research.signal.computed.v1,research.metrics.computed.v1,research.finding.scored.v1,research.question.commands.v1,research.answer.generated.v1,research.alert.commands.v1,research.report.commands.v1,research.entity.state.v1,research.finding.state.v1,research.events.dlq.v1"
+              ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-read" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
+              ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-describe" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
+              ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-cluster-describe" "true"
+
+              vault policy write research-data-platform - <<'EOF'
+              path "secret/data/research-data-platform/database" {
+                capabilities = ["read"]
+              }
+              path "secret/data/research-data-platform/connectors/*" {
+                capabilities = ["read"]
+              }
+              path "secret/metadata/research-data-platform/connectors/*" {
+                capabilities = ["read", "list"]
+              }
+              path "secret/data/kafka-scram-user-research-data-platform" {
+                capabilities = ["read"]
+              }
+              path "secret/data/kafka-scram-user-research-data-platform-password" {
+                capabilities = ["read"]
+              }
+              path "secret/data/redis" {
+                capabilities = ["read"]
+              }
+              EOF
+
+              vault write auth/kubernetes/role/research-data-platform \
+                bound_service_account_names="research-external-secrets" \
+                bound_service_account_namespaces="research" \
+                policies="research-data-platform" \
+                ttl="1h" >/dev/null
+
+              echo "Research database, Vault policy, and Kafka declarations are ready"
+          volumeMounts:
+            - name: vault-root-token
+              mountPath: /vault-token
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: false
+
