@@ -88,6 +88,8 @@ expected_migrations = %w[
   004-concept-metrics.sql
   005-retrieval-and-questions.sql
   006-workspace-isolation.sql
+  007-workspace-discovery.sql
+  008-application-processing-read.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -117,10 +119,14 @@ required_sql = [
   "research.cosine_similarity",
   "research.current_workspace_id",
   "research.list_ingestion_workspaces",
+  "research.list_principal_workspaces",
   "ENABLE ROW LEVEL SECURITY",
   "enforce_artifact_immutability",
   "app-opportunity",
-  "2026-11-10.1"
+  "2026-11-10.1",
+  "2026-11-14.1",
+  "2026-11-14.2",
+  "TO research_app, research_readonly"
 ]
 missing_sql = required_sql.reject { |fragment| sql.include?(fragment) }
 abort "Database schema is missing required contracts: #{missing_sql.join(', ')}" unless missing_sql.empty?

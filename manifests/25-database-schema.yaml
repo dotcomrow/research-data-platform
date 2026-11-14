@@ -1815,4 +1815,68 @@ data:
     ON CONFLICT (version) DO NOTHING;
 
     COMMIT;
+  007-workspace-discovery.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE OR REPLACE FUNCTION research.list_principal_workspaces(principal_subject_id text)
+    RETURNS TABLE (
+      id uuid,
+      workspace_key text,
+      name text,
+      status text,
+      workspace_role text,
+      created_at timestamptz,
+      updated_at timestamptz
+    )
+    LANGUAGE sql
+    STABLE
+    SECURITY DEFINER
+    SET search_path = pg_catalog, research
+    AS $$
+      SELECT
+        w.id,
+        w.workspace_key,
+        w.name,
+        w.status,
+        wp.workspace_role,
+        w.created_at,
+        w.updated_at
+      FROM research.workspace_principals wp
+      JOIN research.workspaces w ON w.id = wp.workspace_id
+      WHERE wp.subject_type = 'user'
+        AND wp.subject_id = principal_subject_id
+        AND wp.status = 'active'
+        AND w.status <> 'archived'
+      ORDER BY w.updated_at DESC, w.name;
+    $$;
+
+    REVOKE ALL ON FUNCTION research.list_principal_workspaces(text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.list_principal_workspaces(text) TO research_app;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-14.1', 'Authenticated workspace discovery for the research application API')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+
+  008-application-processing-read.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    -- Processing tables were introduced after the core default privileges were
+    -- established. Applications may read results; workers remain the writers.
+    GRANT SELECT ON
+      research.processing_pipelines,
+      research.pipeline_steps,
+      research.processing_runs,
+      research.processing_step_runs,
+      research.artifact_analyses
+    TO research_app, research_readonly;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-14.2', 'Application read access to processing results')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
 

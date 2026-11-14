@@ -14,7 +14,9 @@ contain source collectors, the research API, or the research MFE.
 - A dedicated `research` Yugabyte/PostgreSQL database.
 - Separate database identities for schema ownership, application access,
   ingestion, and read-only analysis.
-- Six ordered, checksummed migrations that create 67 generic research tables
+- Eight ordered, checksummed migrations that create 67 generic research tables,
+  add authenticated workspace discovery, and grant the application read access
+  to processing results
   plus an app-opportunity domain pack.
 - Versioned deterministic and AI processing pipelines with reproducible
   processor, prompt, model, run, and output provenance.
@@ -140,6 +142,12 @@ COMMIT;
 Without that transaction setting, scoped queries return no rows. The owner
 identity is reserved for migrations and administration and must not be used by
 application services.
+
+The application role may call
+`research.list_principal_workspaces(principal_subject_id)` to discover only the
+active workspaces attached to the authenticated principal. The function is
+security-definer and is not granted to ingestion, read-only, or public roles;
+all subsequent access still requires the selected workspace transaction scope.
 
 ## Validation
 
