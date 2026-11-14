@@ -32,6 +32,7 @@ spec:
               kubernetes.io/metadata.name: k8s-api-gateway
       ports:
         - { protocol: TCP, port: 8080 }
+        - { protocol: TCP, port: 4143 }
     - from:
         - namespaceSelector:
             matchLabels:
