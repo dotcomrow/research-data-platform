@@ -104,6 +104,15 @@ spec:
               kubernetes.io/metadata.name: drools
       ports:
         - { protocol: TCP, port: 8080 }
+        # Linkerd transport-header mode carries meshed pod traffic on 4143.
+        - { protocol: TCP, port: 4143 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - { protocol: TCP, port: 4317 }
+        - { protocol: TCP, port: 4143 }
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

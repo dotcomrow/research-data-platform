@@ -14,7 +14,7 @@ contain source collectors, the research API, or the research MFE.
 - A dedicated `research` Yugabyte/PostgreSQL database.
 - Separate database identities for schema ownership, application access,
   ingestion, and read-only analysis.
-- Eight ordered, checksummed migrations that create 67 generic research tables,
+- Twelve ordered, checksummed migrations that create 67 generic research tables,
   add authenticated workspace discovery, and grant the application read access
   to processing results
   plus an app-opportunity domain pack.

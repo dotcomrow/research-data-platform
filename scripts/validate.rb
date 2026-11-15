@@ -93,6 +93,7 @@ expected_migrations = %w[
   009-investigation-orchestration.sql
   010-continuous-research-programs.sql
   011-research-policy-audit.sql
+  012-collection-scheduler-privileges.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -138,6 +139,8 @@ required_sql = [
   "2026-11-14.3",
   "2026-11-14.4",
   "2026-11-15.1",
+  "2026-11-15.2",
+  "GRANT UPDATE (next_run_at) ON research.collection_specs TO research_ingest",
   "TO research_app, research_readonly"
 ]
 missing_sql = required_sql.reject { |fragment| sql.include?(fragment) }

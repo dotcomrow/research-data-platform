@@ -2187,3 +2187,17 @@ data:
 
     COMMIT;
 
+  012-collection-scheduler-privileges.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    -- The ingestion scheduler claims due specifications with SELECT FOR UPDATE
+    -- and advances only next_run_at. Keep the grant scoped to that column.
+    GRANT UPDATE (next_run_at) ON research.collection_specs TO research_ingest;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-15.2', 'Permit the ingestion scheduler to claim and advance collection specifications')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+
