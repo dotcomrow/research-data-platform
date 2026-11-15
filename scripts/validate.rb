@@ -186,6 +186,15 @@ kafka_topics = kafka_manifest.last.dig("data", "topics.tsv").lines.each_with_obj
 end.sort
 abort "Event-contract topics and Kafka topic declarations differ" unless event_topics == kafka_topics
 
+kafka_job = documents.find do |_file, _index, document|
+  document["kind"] == "Job" && document.dig("metadata", "name") == "research-kafka-topic-setup"
+end
+abort "research-kafka-topic-setup Job is missing" unless kafka_job
+kafka_script = Array(kafka_job.last.dig("spec", "template", "spec", "containers", 0, "args")).join("\n")
+%w[kafka_cli_retry TopicExistsException].each do |fragment|
+  abort "Kafka topic reconciler is missing #{fragment}" unless kafka_script.include?(fragment)
+end
+
 vault_manifest = files.find { |file| file.basename.to_s == "10-vault-database-bootstrap.yaml" }.read
 missing_acl_topics = event_topics.reject { |topic| vault_manifest.include?(topic) }
 abort "Kafka ACL declaration is missing topics: #{missing_acl_topics.join(', ')}" unless missing_acl_topics.empty?

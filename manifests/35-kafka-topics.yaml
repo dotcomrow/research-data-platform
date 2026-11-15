@@ -108,46 +108,67 @@ spec:
                   --command-config "$CLIENT_CONFIG" "$@"
               }
 
-              auth_output=""
-              until auth_output="$(kafka_cli kafka-broker-api-versions.sh 2>&1)"; do
-                if (( $(date +%s) >= deadline )); then
-                  echo "Research Kafka principal was not reconciled before the deadline" >&2
-                  printf '%s\n' "$auth_output" >&2
-                  exit 1
-                fi
-                echo "Waiting for the central Kafka security reconciler..."
-                sleep "$KAFKA_RETRY_INTERVAL_SECONDS"
-              done
-
-              topic_exists() {
-                kafka_cli kafka-topics.sh --list | grep -Fxq "$1"
+              kafka_cli_retry() {
+                description="$1"
+                shift
+                output=""
+                until output="$(kafka_cli "$@" 2>&1)"; do
+                  if (( $(date +%s) >= deadline )); then
+                    echo "Timed out while attempting to ${description}" >&2
+                    printf '%s\n' "$output" >&2
+                    return 1
+                  fi
+                  echo "Retrying ${description} after a transient Kafka or DNS failure..." >&2
+                  sleep "$KAFKA_RETRY_INTERVAL_SECONDS"
+                done
+                printf '%s\n' "$output"
               }
+
+              kafka_cli_retry "authenticate the research Kafka principal" kafka-broker-api-versions.sh >/dev/null
 
               while IFS=$'\t' read -r topic partitions retention_ms cleanup_policy segment_ms; do
                 [[ -n "$topic" ]] || continue
-                if ! topic_exists "$topic"; then
-                  kafka_cli kafka-topics.sh --create \
+                topic_list="$(kafka_cli_retry "list Kafka topics" kafka-topics.sh --list)"
+                if ! grep -Fxq "$topic" <<< "$topic_list"; then
+                  create_output=""
+                  until create_output="$(kafka_cli kafka-topics.sh --create \
                     --topic "$topic" \
                     --partitions "$partitions" \
                     --replication-factor "$KAFKA_REPLICATION_FACTOR" \
                     --config "min.insync.replicas=${KAFKA_MIN_INSYNC_REPLICAS}" \
                     --config "retention.ms=${retention_ms}" \
                     --config "segment.ms=${segment_ms}" \
-                    --config "cleanup.policy=${cleanup_policy}"
+                    --config "cleanup.policy=${cleanup_policy}" 2>&1)"; do
+                    if grep -Eq "TopicExistsException|already exists" <<< "$create_output"; then
+                      create_output=""
+                      break
+                    fi
+                    if (( $(date +%s) >= deadline )); then
+                      echo "Timed out while creating topic ${topic}" >&2
+                      printf '%s\n' "$create_output" >&2
+                      exit 1
+                    fi
+                    echo "Retrying creation of topic ${topic} after a transient Kafka or DNS failure..." >&2
+                    sleep "$KAFKA_RETRY_INTERVAL_SECONDS"
+                  done
+                  [[ -z "$create_output" ]] || printf '%s\n' "$create_output"
                 fi
 
-                current_partitions="$(kafka_cli kafka-topics.sh --describe --topic "$topic" | sed -n 's/.*PartitionCount: \([0-9][0-9]*\).*/\1/p' | head -n1)"
+                topic_description="$(kafka_cli_retry "describe topic ${topic}" kafka-topics.sh --describe --topic "$topic")"
+                current_partitions="$(sed -n 's/.*PartitionCount: \([0-9][0-9]*\).*/\1/p' <<< "$topic_description" | head -n1)"
                 if [[ -n "$current_partitions" && "$current_partitions" -lt "$partitions" ]]; then
-                  kafka_cli kafka-topics.sh --alter --topic "$topic" --partitions "$partitions"
+                  kafka_cli_retry "increase partitions for topic ${topic}" \
+                    kafka-topics.sh --alter --topic "$topic" --partitions "$partitions"
                 fi
 
                 cleanup_config="$cleanup_policy"
                 if [[ "$cleanup_policy" == *,* ]]; then
                   cleanup_config="[${cleanup_policy}]"
                 fi
-                kafka_cli kafka-configs.sh --alter --entity-type topics --entity-name "$topic" \
+                kafka_cli_retry "update configuration for topic ${topic}" \
+                  kafka-configs.sh --alter --entity-type topics --entity-name "$topic" \
                   --add-config "min.insync.replicas=${KAFKA_MIN_INSYNC_REPLICAS},retention.ms=${retention_ms},segment.ms=${segment_ms},cleanup.policy=${cleanup_config}"
-                kafka_cli kafka-topics.sh --describe --topic "$topic"
+                kafka_cli_retry "verify topic ${topic}" kafka-topics.sh --describe --topic "$topic"
               done < /config/topics.tsv
 
               echo "Research Kafka topics are reconciled"
