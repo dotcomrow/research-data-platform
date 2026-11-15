@@ -90,6 +90,9 @@ expected_migrations = %w[
   006-workspace-isolation.sql
   007-workspace-discovery.sql
   008-application-processing-read.sql
+  009-investigation-orchestration.sql
+  010-continuous-research-programs.sql
+  011-research-policy-audit.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -116,6 +119,12 @@ required_sql = [
   "CREATE TABLE IF NOT EXISTS research.entity_metric_windows",
   "CREATE TABLE IF NOT EXISTS research.research_questions",
   "CREATE TABLE IF NOT EXISTS research.retrieval_results",
+  "CREATE TABLE IF NOT EXISTS research.investigation_recipes",
+  "CREATE TABLE IF NOT EXISTS research.investigations",
+  "CREATE TABLE IF NOT EXISTS research.investigation_steps",
+  "CREATE TABLE IF NOT EXISTS research.research_programs",
+  "CREATE TABLE IF NOT EXISTS research.discovery_frontier",
+  "ALTER TABLE research.decisions ENABLE ROW LEVEL SECURITY",
   "research.cosine_similarity",
   "research.current_workspace_id",
   "research.list_ingestion_workspaces",
@@ -126,6 +135,9 @@ required_sql = [
   "2026-11-10.1",
   "2026-11-14.1",
   "2026-11-14.2",
+  "2026-11-14.3",
+  "2026-11-14.4",
+  "2026-11-15.1",
   "TO research_app, research_readonly"
 ]
 missing_sql = required_sql.reject { |fragment| sql.include?(fragment) }

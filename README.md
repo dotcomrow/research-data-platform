@@ -100,6 +100,24 @@ store only Vault credential references.
 
 ## Processing and retrieval
 
+The platform also stores versioned investigation recipes and bounded parent/child
+investigations. A recipe expands an entity, finding, observation, artifact, or
+topic into traceable collection tasks while preserving the originating target,
+depth limit, budget, steps, and collection lineage. The initial recipes cover a
+generic public landscape and an application-product landscape.
+
+Long-running research programs provide the always-on layer. Each program owns
+its source configuration, interval tasks, crawl limits, seed terms and URLs,
+and a durable discovery frontier. Frontier entries retain depth, parent URL,
+attempt state, lease, revisit time, and the program/source that discovered them,
+so collection can stop and resume without losing its place.
+
+Tunable collection and processing policies can be evaluated by the external
+`research-policy` Drools container. Workers execute the returned action plans
+and persist both Drools and deterministic fallback results in the generic
+`research.decisions` audit table. Decision rows are workspace-isolated, and the
+research namespace has explicit egress to the KIE auth proxy in `drools`.
+
 Each collection specification has a normalized schedule, concurrency and
 jitter controls, source-terms review metadata, and an original-content policy.
 Collected artifacts pass through versioned processing pipelines. A pipeline
