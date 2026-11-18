@@ -98,6 +98,10 @@ spec:
               kubernetes.io/metadata.name: ollama
       ports:
         - { protocol: TCP, port: 11434 }
+        # User-scoped generation goes through OpenWebUI and its identity bridge.
+        - { protocol: TCP, port: 8080 }
+        # Linkerd transport-header mode carries meshed pod traffic on 4143.
+        - { protocol: TCP, port: 4143 }
     - to:
         - namespaceSelector:
             matchLabels:
