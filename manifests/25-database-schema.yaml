@@ -2201,3 +2201,116 @@ data:
 
     COMMIT;
 
+  013-user-attribution-and-ai-history.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.principals (
+      principal_id text PRIMARY KEY,
+      subject_type text NOT NULL DEFAULT 'user' CHECK (subject_type IN ('user','service')),
+      issuer text NOT NULL,
+      subject text NOT NULL,
+      email text,
+      display_name text,
+      preferred_username text,
+      openwebui_user_id text,
+      attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      first_seen_at timestamptz NOT NULL DEFAULT now(),
+      last_seen_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (issuer, subject)
+    );
+    CREATE INDEX IF NOT EXISTS principals_openwebui_user_idx
+      ON research.principals(openwebui_user_id) WHERE openwebui_user_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS research.action_audit (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      actor_principal_id text NOT NULL,
+      action_key text NOT NULL,
+      resource_type text NOT NULL,
+      resource_id text,
+      correlation_id text,
+      status text NOT NULL DEFAULT 'succeeded' CHECK (status IN ('requested','running','succeeded','partial','failed','cancelled')),
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      occurred_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS action_audit_workspace_actor_idx
+      ON research.action_audit(workspace_id, actor_principal_id, occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS action_audit_resource_idx
+      ON research.action_audit(workspace_id, resource_type, resource_id, occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS action_audit_correlation_idx
+      ON research.action_audit(correlation_id) WHERE correlation_id IS NOT NULL;
+
+    ALTER TABLE research.source_connections ADD COLUMN IF NOT EXISTS created_by text;
+    ALTER TABLE research.search_queries ADD COLUMN IF NOT EXISTS created_by text;
+    ALTER TABLE research.collection_specs ADD COLUMN IF NOT EXISTS created_by text;
+    ALTER TABLE research.collection_runs ADD COLUMN IF NOT EXISTS requested_by text;
+    ALTER TABLE research.artifacts ADD COLUMN IF NOT EXISTS attributed_to text;
+    ALTER TABLE research.processing_runs ADD COLUMN IF NOT EXISTS initiated_by text;
+    ALTER TABLE research.retrieval_runs ADD COLUMN IF NOT EXISTS requested_by text;
+    ALTER TABLE research.research_questions ADD COLUMN IF NOT EXISTS openwebui_user_id text;
+    ALTER TABLE research.research_questions ADD COLUMN IF NOT EXISTS openwebui_chat_id text;
+    ALTER TABLE research.generated_answers ADD COLUMN IF NOT EXISTS generated_for text;
+    ALTER TABLE research.generated_answers ADD COLUMN IF NOT EXISTS openwebui_chat_id text;
+    ALTER TABLE research.artifact_analyses ADD COLUMN IF NOT EXISTS openwebui_chat_id text;
+
+    INSERT INTO research.principals
+      (principal_id, subject_type, issuer, subject, attributes)
+    SELECT DISTINCT wp.subject_id,
+      CASE WHEN wp.subject_type = 'service' THEN 'service' ELSE 'user' END,
+      CASE WHEN position('#' IN wp.subject_id) > 0 THEN split_part(wp.subject_id, '#', 1) ELSE 'legacy' END,
+      CASE WHEN position('#' IN wp.subject_id) > 0 THEN substring(wp.subject_id FROM position('#' IN wp.subject_id) + 1) ELSE wp.subject_id END,
+      jsonb_build_object('migrated_from', 'workspace_principals')
+    FROM research.workspace_principals wp
+    WHERE wp.subject_type IN ('user','service')
+    ON CONFLICT (principal_id) DO NOTHING;
+
+    UPDATE research.search_queries sq SET created_by = p.created_by
+    FROM research.projects p
+    WHERE sq.project_id = p.id AND sq.created_by IS NULL AND p.created_by IS NOT NULL;
+    UPDATE research.collection_specs cs SET created_by = p.created_by
+    FROM research.projects p
+    WHERE cs.project_id = p.id AND cs.created_by IS NULL AND p.created_by IS NOT NULL;
+    UPDATE research.source_connections sc SET created_by = attribution.created_by
+    FROM (
+      SELECT cs.source_connection_id, min(cs.created_by) AS created_by
+      FROM research.collection_specs cs
+      WHERE cs.created_by IS NOT NULL
+      GROUP BY cs.source_connection_id
+    ) attribution
+    WHERE sc.id = attribution.source_connection_id AND sc.created_by IS NULL;
+    UPDATE research.collection_runs cr SET requested_by = cs.created_by
+    FROM research.collection_specs cs
+    WHERE cr.collection_spec_id = cs.id AND cr.requested_by IS NULL AND cs.created_by IS NOT NULL;
+    UPDATE research.artifacts a SET attributed_to = cr.requested_by
+    FROM research.collection_runs cr
+    WHERE a.collection_run_id = cr.id AND a.attributed_to IS NULL AND cr.requested_by IS NOT NULL;
+    UPDATE research.processing_runs pr SET initiated_by = a.attributed_to
+    FROM research.artifacts a
+    WHERE pr.artifact_id = a.id AND pr.initiated_by IS NULL AND a.attributed_to IS NOT NULL;
+    UPDATE research.retrieval_runs rr SET requested_by = rq.asked_by
+    FROM research.research_questions rq
+    WHERE rr.question_id = rq.id AND rr.requested_by IS NULL AND rq.asked_by IS NOT NULL;
+    UPDATE research.generated_answers ga SET generated_for = rq.asked_by
+    FROM research.research_questions rq
+    WHERE ga.question_id = rq.id AND ga.generated_for IS NULL AND rq.asked_by IS NOT NULL;
+
+    ALTER TABLE research.action_audit ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.action_audit;
+    CREATE POLICY workspace_isolation ON research.action_audit
+      USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+
+    GRANT SELECT, INSERT, UPDATE ON research.principals TO research_app;
+    GRANT SELECT ON research.principals TO research_ingest, research_readonly;
+    GRANT SELECT, INSERT ON research.action_audit TO research_app, research_ingest;
+    GRANT SELECT ON research.action_audit TO research_readonly;
+    GRANT UPDATE (openwebui_user_id, openwebui_chat_id) ON research.research_questions TO research_ingest;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-16.1', 'Canonical principals, complete action attribution, and user-owned OpenWebUI history')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+

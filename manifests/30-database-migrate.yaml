@@ -95,7 +95,7 @@ spec:
               SQL
               done
 
-              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 12
+              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 13
               psql -X -At -v ON_ERROR_STOP=1 -c \
                 "SELECT version || '|' || description FROM research.schema_versions ORDER BY applied_at;"
               test "$(psql -X -At -c "SELECT count(*) FROM research.source_types")" -ge 21
@@ -106,6 +106,8 @@ spec:
               test "$(psql -X -At -c "SELECT count(*) FROM research.investigation_recipes WHERE status = 'active'")" -ge 2
               test "$(psql -X -At -c "SELECT to_regclass('research.discovery_frontier') IS NOT NULL")" = "t"
               test "$(psql -X -At -c "SELECT relrowsecurity FROM pg_class WHERE oid = 'research.decisions'::regclass")" = "t"
+              test "$(psql -X -At -c "SELECT to_regclass('research.principals') IS NOT NULL")" = "t"
+              test "$(psql -X -At -c "SELECT to_regclass('research.action_audit') IS NOT NULL")" = "t"
               echo "Research database migration and seed verification complete"
           volumeMounts:
             - name: schema
