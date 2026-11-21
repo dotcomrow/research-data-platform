@@ -27,18 +27,6 @@ spec:
           image: postgres:16-alpine
           imagePullPolicy: IfNotPresent
           env:
-            - name: PGHOST
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_HOST } }
-            - name: PGPORT
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_PORT } }
-            - name: PGDATABASE
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_NAME } }
-            - name: PGUSER
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_OWNER_USERNAME } }
-            - name: PGPASSWORD
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_OWNER_PASSWORD } }
-            - name: PGSSLMODE
-              valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_SSLMODE } }
             - name: DB_TUNNEL_HOST
               valueFrom: { secretKeyRef: { name: research-db-tunnel, key: DB_TUNNEL_HOST } }
             - name: DB_TUNNEL_PRIVATE_KEY_B64
@@ -48,6 +36,21 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
+              while true; do
+                PGHOST="$(cat /runtime-secret/DB_HOST 2>/dev/null || true)"
+                PGPORT="$(cat /runtime-secret/DB_PORT 2>/dev/null || true)"
+                if [ "$PGHOST" = "127.0.0.1" ] && [ "$PGPORT" = "15432" ]; then
+                  break
+                fi
+                echo "Waiting for External Secrets to publish the Oracle PostgreSQL endpoint..."
+                sleep 5
+              done
+              export PGHOST PGPORT
+              export PGDATABASE="$(cat /runtime-secret/DB_NAME)"
+              export PGUSER="$(cat /runtime-secret/DB_OWNER_USERNAME)"
+              export PGPASSWORD="$(cat /runtime-secret/DB_OWNER_PASSWORD)"
+              export PGSSLMODE="$(cat /runtime-secret/DB_SSLMODE)"
+
               /db-tunnel/start.sh &
               tunnel_pid="$!"
               trap 'kill "$tunnel_pid" >/dev/null 2>&1 || true' EXIT
@@ -130,6 +133,9 @@ spec:
             - name: db-tunnel-script
               mountPath: /db-tunnel
               readOnly: true
+            - name: runtime-secret
+              mountPath: /runtime-secret
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: false
@@ -143,4 +149,7 @@ spec:
           configMap:
             name: research-db-tunnel
             defaultMode: 0555
+        - name: runtime-secret
+          secret:
+            secretName: research-data-platform-runtime
 
