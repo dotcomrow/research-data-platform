@@ -1,0 +1,86 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-db-tunnel
+  namespace: research
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: database-tunnel
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  start.sh: |
+    #!/bin/sh
+    set -eu
+
+    apk add --no-cache openssh-client netcat-openbsd >/dev/null
+
+    : "${DB_TUNNEL_HOST:?DB_TUNNEL_HOST is required}"
+    : "${DB_TUNNEL_PRIVATE_KEY_B64:?DB_TUNNEL_PRIVATE_KEY_B64 is required}"
+    DB_TUNNEL_PORT="${DB_TUNNEL_PORT:-22}"
+    DB_TUNNEL_USER="${DB_TUNNEL_USER:-directus_tunnel}"
+    DB_TUNNEL_LOCAL_PORT="${DB_TUNNEL_LOCAL_PORT:-15432}"
+    DB_TUNNEL_REMOTE_PORT="${DB_TUNNEL_REMOTE_PORT:-5432}"
+
+    mkdir -p /tmp/research-db-tunnel
+    KEY_FILE="/tmp/research-db-tunnel/id_ed25519"
+    KNOWN_HOSTS_FILE="/tmp/research-db-tunnel/known_hosts"
+    if printf '%s' "$DB_TUNNEL_PRIVATE_KEY_B64" | base64 --decode >"$KEY_FILE" 2>/dev/null; then
+      true
+    elif printf '%s' "$DB_TUNNEL_PRIVATE_KEY_B64" | base64 -d >"$KEY_FILE" 2>/dev/null; then
+      true
+    else
+      printf '%s' "$DB_TUNNEL_PRIVATE_KEY_B64" | base64 -D >"$KEY_FILE"
+    fi
+    chmod 600 "$KEY_FILE"
+    touch "$KNOWN_HOSTS_FILE"
+
+    postgres_probe() {
+      reply="$(
+        printf '\000\000\000\010\004\322\026/' |
+          nc -w 2 127.0.0.1 "$DB_TUNNEL_LOCAL_PORT" |
+          od -An -tx1 |
+          tr -d ' \n' || true
+      )"
+      case "$reply" in
+        53|4e) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+
+    while true; do
+      for candidate in "$DB_TUNNEL_USER" directus_tunnel ubuntu opc; do
+        [ -n "$candidate" ] || continue
+        ERROR_FILE="/tmp/research-db-tunnel/ssh-$candidate.err"
+        : >"$ERROR_FILE"
+        echo "Starting Oracle PostgreSQL SSH tunnel with user $candidate"
+        ssh -N +          -i "$KEY_FILE" +          -o ExitOnForwardFailure=yes +          -o IdentitiesOnly=yes +          -o BatchMode=yes +          -o ConnectTimeout=10 +          -o ConnectionAttempts=1 +          -o StrictHostKeyChecking=accept-new +          -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" +          -o ServerAliveInterval=30 +          -o ServerAliveCountMax=3 +          -p "$DB_TUNNEL_PORT" +          -L "127.0.0.1:$DB_TUNNEL_LOCAL_PORT:127.0.0.1:$DB_TUNNEL_REMOTE_PORT" +          "$candidate@$DB_TUNNEL_HOST" 2>"$ERROR_FILE" &
+        TUNNEL_PID="$!"
+
+        waited=0
+        verified=false
+        while [ "$waited" -lt 15 ]; do
+          if ! kill -0 "$TUNNEL_PID" >/dev/null 2>&1; then
+            break
+          fi
+          if postgres_probe; then
+            verified=true
+            echo "Oracle PostgreSQL SSH tunnel is ready with user $candidate"
+            break
+          fi
+          sleep 1
+          waited=$((waited + 1))
+        done
+
+        if [ "$verified" = true ]; then
+          wait "$TUNNEL_PID" || true
+          echo "Oracle PostgreSQL SSH tunnel disconnected; reconnecting"
+        else
+          tail -n 2 "$ERROR_FILE" >&2 || true
+          kill "$TUNNEL_PID" >/dev/null 2>&1 || true
+          wait "$TUNNEL_PID" >/dev/null 2>&1 || true
+        fi
+        sleep 2
+      done
+      sleep 3
+    done
