@@ -123,4 +123,11 @@ spec:
       ports:
         - { protocol: TCP, port: 80 }
         - { protocol: TCP, port: 443 }
+    # Reserved public IP of the shared Oracle PostgreSQL VM. Database traffic
+    # remains inside an SSH tunnel; PostgreSQL port 5432 is not exposed.
+    - to:
+        - ipBlock:
+            cidr: 129.151.63.67/32
+      ports:
+        - { protocol: TCP, port: 22 }
 
