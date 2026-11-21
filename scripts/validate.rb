@@ -196,8 +196,10 @@ kafka_script = Array(kafka_job.last.dig("spec", "template", "spec", "containers"
   abort "Kafka topic reconciler is missing #{fragment}" unless kafka_script.include?(fragment)
 end
 
-vault_manifest = files.find { |file| file.basename.to_s == "10-vault-database-bootstrap.yaml" }.read
-missing_acl_topics = event_topics.reject { |topic| vault_manifest.include?(topic) }
+vault_manifests = files.select do |file|
+  ["09-external-postgresql-bootstrap-script.yaml", "10-vault-database-bootstrap.yaml"].include?(file.basename.to_s)
+end.map(&:read).join("\n")
+missing_acl_topics = event_topics.reject { |topic| vault_manifests.include?(topic) }
 abort "Kafka ACL declaration is missing topics: #{missing_acl_topics.join(', ')}" unless missing_acl_topics.empty?
 
 puts "Validated #{documents.length} Kubernetes objects across #{files.length} manifest files."

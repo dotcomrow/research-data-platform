@@ -46,17 +46,19 @@ provider-owned bucket, lifecycle policy, backup decision, and Vault credential.
 
 ## Vector scaling
 
-The `yugabyte-real-array-exact` profile is enabled for the initial corpus. It
+The legacy-named `yugabyte-real-array-exact` profile is enabled for the initial
+corpus. Its identifier is retained for compatibility after the PostgreSQL
+migration; the implementation uses portable PostgreSQL `real[]` values. It
 requires no provider-specific extension and gives deterministic cosine results.
 It scans candidates, so workers should use project/model filters and enforce a
 candidate ceiling. Before the corpus outgrows that boundary, enable one of:
 
-- `yugabyte-pgvector-ybhnsw` after the Yugabyte version and extension lifecycle
-  are approved and tested, including upgrade/index-rebuild requirements; or
+- a PostgreSQL pgvector profile after its extension and index lifecycle are
+  approved and tested, including upgrade/index-rebuild requirements; or
 - `external-vector-service` after selecting an owner, service, credentials,
   backup policy, and consistency contract.
 
-The canonical embedding metadata and content hashes stay in Yugabyte in either
+The canonical embedding metadata and content hashes stay in PostgreSQL in either
 case, so the index can be rebuilt from durable evidence.
 
 ## Runtime isolation

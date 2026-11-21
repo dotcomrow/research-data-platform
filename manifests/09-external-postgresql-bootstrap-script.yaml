@@ -1,0 +1,271 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-external-postgresql-bootstrap
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: research-data-platform
+    app.kubernetes.io/component: database-bootstrap
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+data:
+  bootstrap.sh: |
+    #!/bin/sh
+    set -eu
+
+    apk add --no-cache postgresql15-client jq netcat-openbsd openssh-client openssl >/dev/null
+
+    if [ -s /vault-token/VAULT_TOKEN ]; then
+      export VAULT_TOKEN="$(cat /vault-token/VAULT_TOKEN)"
+    elif [ -s /vault-token/token ]; then
+      export VAULT_TOKEN="$(cat /vault-token/token)"
+    else
+      echo "Vault root-token file is unavailable" >&2
+      exit 1
+    fi
+
+    until vault status >/dev/null 2>&1; do
+      echo "Waiting for Vault..."
+      sleep 3
+    done
+
+    DATABASE_KV_PATH="secret/research-data-platform/database"
+    KAFKA_PRINCIPAL_BASE="secret/kafka-scram-user-research-data-platform"
+    RESEARCH_DATABASE="research"
+
+    if ! vault kv get -format=json "$DATABASE_KV_PATH" >/dev/null 2>&1; then
+      vault kv put "$DATABASE_KV_PATH" initialized=true >/dev/null
+      echo "Initialized $DATABASE_KV_PATH"
+    fi
+
+    ensure_database_field() {
+      field="$1"
+      value="$(vault kv get -field="$field" "$DATABASE_KV_PATH" 2>/dev/null || true)"
+      if [ -z "$value" ]; then
+        value="$(openssl rand -hex 32)"
+        vault kv patch "$DATABASE_KV_PATH" "$field=$value" >/dev/null
+        echo "Generated durable database field $field" >&2
+      else
+        echo "Preserving durable database field $field" >&2
+      fi
+      printf '%s' "$value"
+    }
+
+    ensure_kv_value() {
+      path="$1"
+      desired="$2"
+      current="$(vault kv get -field=value "$path" 2>/dev/null || true)"
+      if [ "$current" != "$desired" ]; then
+        vault kv put "$path" value="$desired" >/dev/null
+        echo "Reconciled Vault declaration $path"
+      else
+        echo "Preserving Vault declaration $path"
+      fi
+    }
+
+    ensure_generated_kv_value() {
+      path="$1"
+      current="$(vault kv get -field=value "$path" 2>/dev/null || true)"
+      if [ -z "$current" ]; then
+        current="$(openssl rand -hex 32)"
+        vault kv put "$path" value="$current" >/dev/null
+        echo "Generated durable Vault value $path"
+      else
+        echo "Preserving durable Vault value $path"
+      fi
+    }
+
+    OWNER_PASSWORD="$(ensure_database_field owner_password)"
+    APP_PASSWORD="$(ensure_database_field app_password)"
+    INGEST_PASSWORD="$(ensure_database_field ingest_password)"
+    READONLY_PASSWORD="$(ensure_database_field readonly_password)"
+    TUNNEL_HOST="$(vault kv get -field=value secret/directus_db_ssh_tunnel_host 2>/dev/null || true)"
+    TUNNEL_KEY_B64="$(vault kv get -field=value secret/directus_db_ssh_private_key_b64 2>/dev/null || true)"
+
+    if [ -z "$TUNNEL_HOST" ] || [ -z "$TUNNEL_KEY_B64" ]; then
+      echo "Missing Oracle PostgreSQL tunnel host or private key in Vault" >&2
+      exit 1
+    fi
+    TUNNEL_USER="directus_tunnel"
+
+    KEY_FILE="/tmp/research-db-tunnel.key"
+    KNOWN_HOSTS_FILE="/tmp/research-db-known-hosts"
+    if printf '%s' "$TUNNEL_KEY_B64" | base64 --decode >"$KEY_FILE" 2>/dev/null; then
+      true
+    elif printf '%s' "$TUNNEL_KEY_B64" | base64 -d >"$KEY_FILE" 2>/dev/null; then
+      true
+    else
+      printf '%s' "$TUNNEL_KEY_B64" | base64 -D >"$KEY_FILE"
+    fi
+    chmod 600 "$KEY_FILE"
+    touch "$KNOWN_HOSTS_FILE"
+
+    ssh_command() {
+      ssh -i "$KEY_FILE" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o ConnectTimeout=10 \
+        -o ConnectionAttempts=1 \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
+        -p 22 "$@"
+    }
+
+    ADMIN_SSH_USER=""
+    for candidate in "$TUNNEL_USER" ubuntu opc; do
+      if ssh_command "$candidate@$TUNNEL_HOST" "sudo -n -u postgres true" >/dev/null 2>&1; then
+        ADMIN_SSH_USER="$candidate"
+        break
+      fi
+    done
+    if [ -z "$ADMIN_SSH_USER" ]; then
+      echo "No configured SSH identity can administer PostgreSQL on $TUNNEL_HOST" >&2
+      exit 1
+    fi
+
+    OWNER_PASS_B64="$(printf '%s' "$OWNER_PASSWORD" | base64 | tr -d '\n')"
+    APP_PASS_B64="$(printf '%s' "$APP_PASSWORD" | base64 | tr -d '\n')"
+    INGEST_PASS_B64="$(printf '%s' "$INGEST_PASSWORD" | base64 | tr -d '\n')"
+    READONLY_PASS_B64="$(printf '%s' "$READONLY_PASSWORD" | base64 | tr -d '\n')"
+    {
+      printf "export OWNER_PASS_B64='%s'\n" "$OWNER_PASS_B64"
+      printf "export APP_PASS_B64='%s'\n" "$APP_PASS_B64"
+      printf "export INGEST_PASS_B64='%s'\n" "$INGEST_PASS_B64"
+      printf "export READONLY_PASS_B64='%s'\n" "$READONLY_PASS_B64"
+      cat <<'REMOTE_BOOTSTRAP'
+    set -eu
+    decode() { printf '%s' "$1" | base64 -d; }
+    sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
+    OWNER_PASSWORD_SQL="$(sql_escape "$(decode "$OWNER_PASS_B64")")"
+    APP_PASSWORD_SQL="$(sql_escape "$(decode "$APP_PASS_B64")")"
+    INGEST_PASSWORD_SQL="$(sql_escape "$(decode "$INGEST_PASS_B64")")"
+    READONLY_PASSWORD_SQL="$(sql_escape "$(decode "$READONLY_PASS_B64")")"
+    sudo -n -u postgres psql -v ON_ERROR_STOP=1 <<SQL
+    DO \$do\$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'research_owner') THEN
+        ALTER ROLE research_owner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 10 PASSWORD '$OWNER_PASSWORD_SQL';
+      ELSE
+        CREATE ROLE research_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 10 PASSWORD '$OWNER_PASSWORD_SQL';
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'research_app') THEN
+        ALTER ROLE research_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 40 PASSWORD '$APP_PASSWORD_SQL';
+      ELSE
+        CREATE ROLE research_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 40 PASSWORD '$APP_PASSWORD_SQL';
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'research_ingest') THEN
+        ALTER ROLE research_ingest WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 60 PASSWORD '$INGEST_PASSWORD_SQL';
+      ELSE
+        CREATE ROLE research_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 60 PASSWORD '$INGEST_PASSWORD_SQL';
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'research_readonly') THEN
+        ALTER ROLE research_readonly WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 20 PASSWORD '$READONLY_PASSWORD_SQL';
+      ELSE
+        CREATE ROLE research_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 20 PASSWORD '$READONLY_PASSWORD_SQL';
+      END IF;
+    END
+    \$do\$;
+    ALTER ROLE research_owner SET statement_timeout = '60s';
+    ALTER ROLE research_owner SET lock_timeout = '10s';
+    ALTER ROLE research_owner SET idle_in_transaction_session_timeout = '60s';
+    ALTER ROLE research_app SET statement_timeout = '60s';
+    ALTER ROLE research_app SET lock_timeout = '10s';
+    ALTER ROLE research_app SET idle_in_transaction_session_timeout = '60s';
+    ALTER ROLE research_ingest SET statement_timeout = '60s';
+    ALTER ROLE research_ingest SET lock_timeout = '10s';
+    ALTER ROLE research_ingest SET idle_in_transaction_session_timeout = '60s';
+    ALTER ROLE research_readonly SET statement_timeout = '60s';
+    ALTER ROLE research_readonly SET lock_timeout = '10s';
+    ALTER ROLE research_readonly SET idle_in_transaction_session_timeout = '60s';
+    SQL
+    if sudo -n -u postgres psql -AtX -c "SELECT 1 FROM pg_database WHERE datname = 'research';" | grep -qx 1; then
+      echo "Database research already exists; preserving it"
+    else
+      sudo -n -u postgres createdb -O research_owner -E UTF8 research
+      echo "Created database research"
+    fi
+    sudo -n -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
+    ALTER DATABASE research OWNER TO research_owner;
+    REVOKE ALL ON DATABASE research FROM PUBLIC;
+    GRANT CONNECT ON DATABASE research TO research_owner, research_app, research_ingest, research_readonly;
+    ALTER ROLE research_owner SET search_path TO research, public;
+    ALTER ROLE research_app SET search_path TO research, public;
+    ALTER ROLE research_ingest SET search_path TO research, public;
+    ALTER ROLE research_readonly SET search_path TO research, public;
+    SQL
+    REMOTE_BOOTSTRAP
+    } | ssh_command "$ADMIN_SSH_USER@$TUNNEL_HOST" bash -s
+
+    ssh_command -N \
+      -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=30 \
+      -o ServerAliveCountMax=3 \
+      -L "127.0.0.1:15432:127.0.0.1:5432" \
+      "$ADMIN_SSH_USER@$TUNNEL_HOST" &
+    TUNNEL_PID="$!"
+    trap 'kill "$TUNNEL_PID" >/dev/null 2>&1 || true' EXIT
+
+    until pg_isready -h 127.0.0.1 -p 15432 -d "$RESEARCH_DATABASE" -U research_owner >/dev/null 2>&1; do
+      if ! kill -0 "$TUNNEL_PID" >/dev/null 2>&1; then
+        echo "Oracle PostgreSQL SSH tunnel exited before becoming ready" >&2
+        exit 1
+      fi
+      echo "Waiting for Oracle PostgreSQL through the SSH tunnel..."
+      sleep 3
+    done
+    PGPASSWORD="$OWNER_PASSWORD" psql -X -v ON_ERROR_STOP=1 \
+      -h 127.0.0.1 -p 15432 -U research_owner -d "$RESEARCH_DATABASE" \
+      -Atc "SELECT current_user || '|' || current_database();" \
+      | grep -qx "research_owner|research"
+
+    vault kv patch "$DATABASE_KV_PATH" \
+      database="$RESEARCH_DATABASE" \
+      host="127.0.0.1" \
+      port="15432" \
+      sslmode="disable" \
+      owner_username="research_owner" \
+      app_username="research_app" \
+      ingest_username="research_ingest" \
+      readonly_username="research_readonly" >/dev/null
+
+    ensure_kv_value "$KAFKA_PRINCIPAL_BASE" "research-data-platform"
+    ensure_generated_kv_value "${KAFKA_PRINCIPAL_BASE}-password"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-topic-all" "research.collection.commands.v1,research.collection.events.v1,research.artifact.ingested.v1,research.processing.commands.v1,research.processing.events.v1,research.observation.extracted.v1,research.embedding.commands.v1,research.signal.computed.v1,research.metrics.computed.v1,research.finding.scored.v1,research.question.commands.v1,research.answer.generated.v1,research.alert.commands.v1,research.report.commands.v1,research.entity.state.v1,research.finding.state.v1,research.events.dlq.v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-read" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-describe" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-cluster-describe" "true"
+
+    vault policy write research-data-platform - <<'EOF'
+    path "secret/data/research-data-platform/database" {
+      capabilities = ["read"]
+    }
+    path "secret/data/research-data-platform/connectors/*" {
+      capabilities = ["read"]
+    }
+    path "secret/metadata/research-data-platform/connectors/*" {
+      capabilities = ["read", "list"]
+    }
+    path "secret/data/directus_db_ssh_tunnel_host" {
+      capabilities = ["read"]
+    }
+    path "secret/data/directus_db_ssh_private_key_b64" {
+      capabilities = ["read"]
+    }
+    path "secret/data/kafka-scram-user-research-data-platform" {
+      capabilities = ["read"]
+    }
+    path "secret/data/kafka-scram-user-research-data-platform-password" {
+      capabilities = ["read"]
+    }
+    path "secret/data/redis" {
+      capabilities = ["read"]
+    }
+    EOF
+
+    vault write auth/kubernetes/role/research-data-platform \
+      bound_service_account_names="research-external-secrets" \
+      bound_service_account_namespaces="research" \
+      policies="research-data-platform" \
+      ttl="1h" >/dev/null
+
+    echo "External research database, Vault policy, and Kafka declarations are ready"

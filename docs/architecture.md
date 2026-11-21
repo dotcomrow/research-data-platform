@@ -38,8 +38,8 @@ Every Kafka event carries:
 - `correlation_id`, `causation_id`, and `idempotency_key`
 - `producer` and a typed `payload`
 
-Kafka transports events; it is not the system of record. Yugabyte is the
-canonical metadata and intelligence store. Object storage holds large original
+Kafka transports events; it is not the system of record. The external Oracle
+PostgreSQL database is the canonical metadata and intelligence store. Object storage holds large original
 artifacts. Redis holds reconstructible cache, leases, and rate-limit state.
 
 ## Data-source rules
@@ -72,11 +72,11 @@ to connect products, problems, features, organizations, people, and topics.
 
 ## Retrieval boundary
 
-Yugabyte stores canonical metadata, evidence, derived concepts, and the
+PostgreSQL stores canonical metadata, evidence, derived concepts, and the
 provider-neutral embedding records. The initial search function computes exact
 cosine similarity over `real[]` values. Exact search is intentionally bounded
 to the early corpus; the `vector_search_profiles` table makes the later choice
-of Yugabyte pgvector/YBHNSW or an external vector service explicit rather than
+of PostgreSQL pgvector or an external vector service explicit rather than
 embedding provider assumptions throughout the schema.
 
 Each question creates a retrieval run containing query terms, optional query

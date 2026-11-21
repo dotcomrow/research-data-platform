@@ -39,10 +39,24 @@ spec:
               valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_OWNER_PASSWORD } }
             - name: PGSSLMODE
               valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_SSLMODE } }
+            - name: DB_TUNNEL_HOST
+              valueFrom: { secretKeyRef: { name: research-db-tunnel, key: DB_TUNNEL_HOST } }
+            - name: DB_TUNNEL_PRIVATE_KEY_B64
+              valueFrom: { secretKeyRef: { name: research-db-tunnel, key: DB_TUNNEL_PRIVATE_KEY_B64 } }
+            - { name: DB_TUNNEL_LOCAL_PORT, value: "15432" }
+            - { name: DB_TUNNEL_REMOTE_PORT, value: "5432" }
           command: ["/bin/sh", "-ec"]
           args:
             - |
+              /db-tunnel/start.sh &
+              tunnel_pid="$!"
+              trap 'kill "$tunnel_pid" >/dev/null 2>&1 || true' EXIT
+
               until pg_isready -h "$PGHOST" -p "$PGPORT" -d "$PGDATABASE" -U "$PGUSER"; do
+                if ! kill -0 "$tunnel_pid" >/dev/null 2>&1; then
+                  echo "Oracle PostgreSQL SSH tunnel exited before the database became ready" >&2
+                  exit 1
+                fi
                 echo "Waiting for research database..."
                 sleep 3
               done
@@ -113,13 +127,20 @@ spec:
             - name: schema
               mountPath: /schema
               readOnly: true
+            - name: db-tunnel-script
+              mountPath: /db-tunnel
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
-            runAsNonRoot: true
-            runAsUser: 70
-            runAsGroup: 70
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
       volumes:
         - name: schema
           configMap:
             name: research-database-schema
+        - name: db-tunnel-script
+          configMap:
+            name: research-db-tunnel
+            defaultMode: 0555
 

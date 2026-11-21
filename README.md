@@ -11,10 +11,11 @@ contain source collectors, the research API, or the research MFE.
 ## What this repository creates
 
 - A `research` Kubernetes namespace and workload identities.
-- A dedicated `research` Yugabyte/PostgreSQL database.
+- A dedicated `research` database on the shared external Oracle PostgreSQL VM,
+  reached only through the standard SSH tunnel.
 - Separate database identities for schema ownership, application access,
   ingestion, and read-only analysis.
-- Twelve ordered, checksummed migrations that create 67 generic research tables,
+- Thirteen ordered, checksummed migrations that create 77 generic research tables,
   add authenticated workspace discovery, and grant the application read access
   to processing results
   plus an app-opportunity domain pack.
@@ -40,7 +41,8 @@ contain source collectors, the research API, or the research MFE.
 | Resource | Owner |
 | --- | --- |
 | Research schemas, roles, source catalog, event contracts, topic declarations | This repository |
-| Yugabyte cluster availability and backups | `yugabyte-deployment` |
+| Oracle VM, PostgreSQL availability, and durable data volume | `suncoast-external-infrastructure` |
+| Multi-database PostgreSQL backups | `k8s-cms` backup workflow |
 | Kafka brokers and central SCRAM/ACL reconciliation | `k8s-kafka` |
 | Redis cluster and password | `k8s-redis` |
 | Directus platform metadata | `k8s-cms` |
@@ -48,7 +50,7 @@ contain source collectors, the research API, or the research MFE.
 | R2/GCS bucket provisioning | The selected provider's Terraform owner |
 
 The research MFE must use shell-owned named HTTP or GraphQL services. Browser
-code must never connect directly to Yugabyte, Kafka, Redis, Vault, or object
+code must never connect directly to PostgreSQL, Kafka, Redis, Vault, or object
 storage.
 
 ## Apply order
@@ -65,9 +67,13 @@ Important prerequisites:
 - Vault is available at `vault.vault.svc.cluster.local:8200` and the
   `vault-root-token` Secret exists in the `vault` namespace, matching the
   established platform bootstrap pattern.
-- Yugabyte is reachable at
-  `yb-tserver-service.yugabyte.svc.cluster.local:5433` and
-  `secret/vaultadmin` exists in Vault.
+- The Oracle PostgreSQL VM and reserved IP have been provisioned by
+  `suncoast-external-infrastructure`.
+- The shared tunnel host and private key exist in Vault as
+  `secret/directus_db_ssh_tunnel_host#value` and
+  `secret/directus_db_ssh_private_key_b64#value`. The existing tunnel key is
+  also authorized for the VM's `ubuntu` administrator so a fresh platform can
+  reconcile roles and create the database without another secret.
 - External Secrets and its `external-secrets.io/v1` CRDs are installed.
 - The shared Kafka security reconciler is running and watches
   `secret/kafka-scram-user-*` declarations.
@@ -77,8 +83,9 @@ Important prerequisites:
 
 ## Reconciliation flow
 
-1. `10-vault-database-bootstrap.yaml` creates the database roles and durable
-   Vault values, and declares the Kafka principal and ACL contract.
+1. `09-external-postgresql-bootstrap-script.yaml` and
+   `10-vault-database-bootstrap.yaml` preserve or create the external database,
+   roles, and durable Vault values. An existing database is never rebuilt.
 2. `15-runtime-secrets.yaml` materializes only the credentials required by
    research workloads.
 3. `30-database-migrate.yaml` applies each numbered SQL migration from
@@ -90,7 +97,7 @@ Important prerequisites:
 
 ## Storage strategy
 
-Small source responses may be stored inline in Yugabyte. Large or binary
+Small source responses may be stored inline in PostgreSQL. Large or binary
 artifacts use `object_uri` plus a SHA-256 digest. The included PVC is staging
 and replay space, not the long-term archive. R2 and GCS profiles are registered
 but disabled until provider-owned buckets and Vault credentials exist.
@@ -136,7 +143,7 @@ Question answering records the question, hybrid keyword/vector/graph retrieval
 run, ranked inputs, generated answer version, and evidence citations. The
 enabled starter vector profile performs exact cosine search over PostgreSQL
 `real[]` values. It is correct and portable for an initial corpus, but it is
-not an approximate index: move to the disabled Yugabyte pgvector/YBHNSW or an
+not an approximate index: move to a PostgreSQL pgvector index or an
 external vector profile before candidate scans become large. That backend
 change does not alter the evidence or question model.
 
