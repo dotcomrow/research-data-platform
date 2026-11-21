@@ -54,7 +54,20 @@ data:
         ERROR_FILE="/tmp/research-db-tunnel/ssh-$candidate.err"
         : >"$ERROR_FILE"
         echo "Starting Oracle PostgreSQL SSH tunnel with user $candidate"
-        ssh -N +          -i "$KEY_FILE" +          -o ExitOnForwardFailure=yes +          -o IdentitiesOnly=yes +          -o BatchMode=yes +          -o ConnectTimeout=10 +          -o ConnectionAttempts=1 +          -o StrictHostKeyChecking=accept-new +          -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" +          -o ServerAliveInterval=30 +          -o ServerAliveCountMax=3 +          -p "$DB_TUNNEL_PORT" +          -L "127.0.0.1:$DB_TUNNEL_LOCAL_PORT:127.0.0.1:$DB_TUNNEL_REMOTE_PORT" +          "$candidate@$DB_TUNNEL_HOST" 2>"$ERROR_FILE" &
+        ssh -N \
+          -i "$KEY_FILE" \
+          -o ExitOnForwardFailure=yes \
+          -o IdentitiesOnly=yes \
+          -o BatchMode=yes \
+          -o ConnectTimeout=10 \
+          -o ConnectionAttempts=1 \
+          -o StrictHostKeyChecking=accept-new \
+          -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
+          -o ServerAliveInterval=30 \
+          -o ServerAliveCountMax=3 \
+          -p "$DB_TUNNEL_PORT" \
+          -L "127.0.0.1:$DB_TUNNEL_LOCAL_PORT:127.0.0.1:$DB_TUNNEL_REMOTE_PORT" \
+          "$candidate@$DB_TUNNEL_HOST" 2>"$ERROR_FILE" &
         TUNNEL_PID="$!"
 
         waited=0
