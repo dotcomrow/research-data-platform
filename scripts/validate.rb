@@ -96,6 +96,7 @@ expected_migrations = %w[
   012-collection-scheduler-privileges.sql
   013-user-attribution-and-ai-history.sql
   014-postgresql-provider-normalization.sql
+  015-project-policy-rules.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -127,6 +128,8 @@ required_sql = [
   "CREATE TABLE IF NOT EXISTS research.investigation_steps",
   "CREATE TABLE IF NOT EXISTS research.research_programs",
   "CREATE TABLE IF NOT EXISTS research.discovery_frontier",
+  "CREATE TABLE IF NOT EXISTS research.project_policy_rules",
+  "CREATE TABLE IF NOT EXISTS research.project_policy_rule_versions",
   "ALTER TABLE research.decisions ENABLE ROW LEVEL SECURITY",
   "research.cosine_similarity",
   "research.current_workspace_id",

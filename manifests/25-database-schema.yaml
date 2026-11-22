@@ -2328,3 +2328,142 @@ data:
 
     COMMIT;
 
+  015-project-policy-rules.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.project_policy_rules (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      rule_key text NOT NULL,
+      name text NOT NULL,
+      description text,
+      decision_point text NOT NULL DEFAULT 'artifact-processing',
+      status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled','deleted')),
+      sort_order integer NOT NULL DEFAULT 100 CHECK (sort_order BETWEEN 0 AND 10000),
+      conditions jsonb NOT NULL DEFAULT '{}'::jsonb,
+      actions jsonb NOT NULL DEFAULT '{}'::jsonb,
+      version integer NOT NULL DEFAULT 1 CHECK (version > 0),
+      created_by text,
+      updated_by text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (project_id, rule_key)
+    );
+    CREATE INDEX IF NOT EXISTS project_policy_rules_project_order_idx
+      ON research.project_policy_rules(project_id, status, sort_order, rule_key);
+
+    CREATE TABLE IF NOT EXISTS research.project_policy_rule_versions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      rule_id uuid NOT NULL REFERENCES research.project_policy_rules(id) ON DELETE CASCADE,
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      rule_key text NOT NULL,
+      version integer NOT NULL,
+      name text NOT NULL,
+      description text,
+      decision_point text NOT NULL,
+      status text NOT NULL,
+      sort_order integer NOT NULL,
+      conditions jsonb NOT NULL,
+      actions jsonb NOT NULL,
+      changed_by text,
+      change_kind text NOT NULL CHECK (change_kind IN ('created','updated','deleted','seeded')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (rule_id, version)
+    );
+    CREATE INDEX IF NOT EXISTS project_policy_rule_versions_project_idx
+      ON research.project_policy_rule_versions(project_id, rule_key, version DESC);
+
+    CREATE OR REPLACE FUNCTION research.seed_project_policy_rules()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO research.project_policy_rules
+        (workspace_id, project_id, rule_key, name, description, sort_order, conditions, actions, created_by, updated_by)
+      VALUES
+        (NEW.workspace_id, NEW.id, 'recurring-complaints', 'Recurring complaints',
+         'Increase the opportunity score when the same concepts accumulate repeated complaints.', 100,
+         '{"minimum_complaints":2}'::jsonb,
+         '{"complaint_weight":12,"maximum_score_contribution":60,"priority":175,"revisit_hours":24,"use_ai_summary":true,"reason":"recurring-complaints"}'::jsonb,
+         NEW.created_by, NEW.created_by),
+        (NEW.workspace_id, NEW.id, 'feature-request-convergence', 'Feature request convergence',
+         'Increase the opportunity score when requested capabilities recur across evidence.', 200,
+         '{"minimum_feature_requests":2}'::jsonb,
+         '{"feature_request_weight":15,"maximum_score_contribution":60,"priority":175,"revisit_hours":24,"use_ai_summary":true,"reason":"feature-request-convergence"}'::jsonb,
+         NEW.created_by, NEW.created_by),
+        (NEW.workspace_id, NEW.id, 'independent-source-support', 'Independent source support',
+         'Increase confidence and score when evidence comes from independent source connections.', 300,
+         '{"minimum_distinct_sources":3}'::jsonb,
+         '{"source_weight":4,"maximum_score_contribution":20,"minimum_confidence":0.5,"reason":"independent-source-support"}'::jsonb,
+         NEW.created_by, NEW.created_by)
+      ON CONFLICT (project_id, rule_key) DO NOTHING;
+      INSERT INTO research.project_policy_rule_versions
+        (rule_id, workspace_id, project_id, rule_key, version, name, description,
+         decision_point, status, sort_order, conditions, actions, changed_by, change_kind)
+      SELECT id, workspace_id, project_id, rule_key, version, name, description,
+        decision_point, status, sort_order, conditions, actions, created_by, 'seeded'
+      FROM research.project_policy_rules
+      WHERE project_id = NEW.id
+      ON CONFLICT (rule_id, version) DO NOTHING;
+      RETURN NEW;
+    END;
+    $$;
+
+    DROP TRIGGER IF EXISTS projects_seed_policy_rules ON research.projects;
+    CREATE TRIGGER projects_seed_policy_rules
+      AFTER INSERT ON research.projects
+      FOR EACH ROW EXECUTE FUNCTION research.seed_project_policy_rules();
+
+    INSERT INTO research.project_policy_rules
+      (workspace_id, project_id, rule_key, name, description, sort_order, conditions, actions, created_by, updated_by)
+    SELECT p.workspace_id, p.id, defaults.rule_key, defaults.name, defaults.description,
+      defaults.sort_order, defaults.conditions, defaults.actions, p.created_by, p.created_by
+    FROM research.projects p
+    CROSS JOIN (VALUES
+      ('recurring-complaints', 'Recurring complaints',
+       'Increase the opportunity score when the same concepts accumulate repeated complaints.', 100,
+       '{"minimum_complaints":2}'::jsonb,
+       '{"complaint_weight":12,"maximum_score_contribution":60,"priority":175,"revisit_hours":24,"use_ai_summary":true,"reason":"recurring-complaints"}'::jsonb),
+      ('feature-request-convergence', 'Feature request convergence',
+       'Increase the opportunity score when requested capabilities recur across evidence.', 200,
+       '{"minimum_feature_requests":2}'::jsonb,
+       '{"feature_request_weight":15,"maximum_score_contribution":60,"priority":175,"revisit_hours":24,"use_ai_summary":true,"reason":"feature-request-convergence"}'::jsonb),
+      ('independent-source-support', 'Independent source support',
+       'Increase confidence and score when evidence comes from independent source connections.', 300,
+       '{"minimum_distinct_sources":3}'::jsonb,
+       '{"source_weight":4,"maximum_score_contribution":20,"minimum_confidence":0.5,"reason":"independent-source-support"}'::jsonb)
+    ) AS defaults(rule_key, name, description, sort_order, conditions, actions)
+    ON CONFLICT (project_id, rule_key) DO NOTHING;
+
+    INSERT INTO research.project_policy_rule_versions
+      (rule_id, workspace_id, project_id, rule_key, version, name, description,
+       decision_point, status, sort_order, conditions, actions, changed_by, change_kind)
+    SELECT id, workspace_id, project_id, rule_key, version, name, description,
+      decision_point, status, sort_order, conditions, actions, created_by, 'seeded'
+    FROM research.project_policy_rules
+    ON CONFLICT (rule_id, version) DO NOTHING;
+
+    ALTER TABLE research.project_policy_rules ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY workspace_isolation ON research.project_policy_rules
+      USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+    ALTER TABLE research.project_policy_rule_versions ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY workspace_isolation ON research.project_policy_rule_versions
+      USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+
+    DROP TRIGGER IF EXISTS project_policy_rules_set_updated_at ON research.project_policy_rules;
+    CREATE TRIGGER project_policy_rules_set_updated_at BEFORE UPDATE ON research.project_policy_rules
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+
+    GRANT SELECT, INSERT, UPDATE ON research.project_policy_rules TO research_app;
+    GRANT SELECT, INSERT ON research.project_policy_rule_versions TO research_app;
+    GRANT SELECT ON research.project_policy_rules, research.project_policy_rule_versions TO research_ingest, research_readonly;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-21.1', 'Versioned project policy rules for user-tunable Drools opportunity scoring')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+
