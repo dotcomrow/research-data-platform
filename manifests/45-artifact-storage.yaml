@@ -30,7 +30,7 @@ data:
   storage.yaml: |
     schema_version: "1.0.0"
     inline:
-      provider: yugabyte
+      provider: postgresql
       maximum_bytes: 262144
       durable: true
     cluster-staging:

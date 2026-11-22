@@ -15,7 +15,7 @@ contain source collectors, the research API, or the research MFE.
   reached only through the standard SSH tunnel.
 - Separate database identities for schema ownership, application access,
   ingestion, and read-only analysis.
-- Thirteen ordered, checksummed migrations that create 77 generic research tables,
+- Fourteen ordered, checksummed migrations that create 77 generic research tables,
   add authenticated workspace discovery, and grant the application read access
   to processing results
   plus an app-opportunity domain pack.

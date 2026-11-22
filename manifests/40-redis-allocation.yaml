@@ -18,7 +18,7 @@ data:
       research:cache: general reconstructible cache
       research:lease: distributed collection and processing leases
       research:rate: connector rate-limit state
-      research:cursor: short-lived cursor checkpoints before Yugabyte commit
+      research:cursor: short-lived cursor checkpoints before PostgreSQL commit
       research:idempotency: short-lived duplicate suppression
     rules:
       - Every key must include the workspace ID when workspace-scoped.

@@ -95,6 +95,7 @@ expected_migrations = %w[
   011-research-policy-audit.sql
   012-collection-scheduler-privileges.sql
   013-user-attribution-and-ai-history.sql
+  014-postgresql-provider-normalization.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 

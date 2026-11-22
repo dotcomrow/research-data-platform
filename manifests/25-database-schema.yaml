@@ -882,6 +882,20 @@ data:
       GRANT USAGE, SELECT ON SEQUENCES TO research_app, research_ingest;
 
     COMMIT;
+
+  014-postgresql-provider-normalization.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    UPDATE research.storage_profiles
+    SET provider = 'postgresql', updated_at = now()
+    WHERE profile_key = 'inline' AND provider = 'yugabyte';
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-11-21.1', 'Normalize inline storage provider after Oracle PostgreSQL migration')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
   003-concept-graph.sql: |
     \set ON_ERROR_STOP on
     BEGIN;
