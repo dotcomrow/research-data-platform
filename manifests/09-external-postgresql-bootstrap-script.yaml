@@ -13,7 +13,7 @@ data:
     #!/bin/sh
     set -eu
 
-    apk add --no-cache postgresql15-client jq netcat-openbsd openssh-client openssl >/dev/null
+    apk add --no-cache postgresql-client jq netcat-openbsd openssh-client openssl >/dev/null
 
     if [ -s /vault-token/VAULT_TOKEN ]; then
       export VAULT_TOKEN="$(cat /vault-token/VAULT_TOKEN)"
