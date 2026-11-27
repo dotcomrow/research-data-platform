@@ -84,9 +84,9 @@ data:
         content: [pages, structured-data, links]
       - key: public-api
         category: api
-        auth: connector-specific
+        auth: public-or-vault-reference
         default_enabled: false
-        content: [records, documents, metrics]
+        content: [rest, graphql, records, documents, metrics, pagination, response-mapping]
       - key: file-import
         category: import
         auth: workspace

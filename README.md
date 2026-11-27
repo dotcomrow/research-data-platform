@@ -105,6 +105,13 @@ but disabled until provider-owned buckets and Vault credentials exist.
 No provider credential placeholders are committed to Git. Connector records
 store only Vault credential references.
 
+Public API tasks can call REST or GraphQL endpoints with response mapping,
+bounded pagination, and optional authentication. Authenticated tasks reference
+a flat Vault path named `secret/research-api-<name>`. Each such secret must
+contain exactly one key named `value`; task records and Kubernetes manifests
+never contain the credential itself. The user creates and retains these Vault
+secrets before the task is run.
+
 ## Processing and retrieval
 
 The platform also stores versioned investigation recipes and bounded parent/child

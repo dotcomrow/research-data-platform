@@ -245,6 +245,9 @@ data:
     path "secret/metadata/research-data-platform/connectors/*" {
       capabilities = ["read", "list"]
     }
+    path "secret/data/research-api-*" {
+      capabilities = ["read"]
+    }
     path "secret/data/directus_db_ssh_tunnel_host" {
       capabilities = ["read"]
     }
@@ -263,7 +266,7 @@ data:
     EOF
 
     vault write auth/kubernetes/role/research-data-platform \
-      bound_service_account_names="research-external-secrets" \
+      bound_service_account_names="research-external-secrets,research-collection-service" \
       bound_service_account_namespaces="research" \
       policies="research-data-platform" \
       ttl="1h" >/dev/null
