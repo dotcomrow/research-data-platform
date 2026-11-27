@@ -169,10 +169,10 @@ end
 abort "research-source-catalog ConfigMap is missing" unless source_catalog_manifest
 source_catalog = YAML.safe_load(source_catalog_manifest.last.dig("data", "catalog.yaml"), aliases: false)
 catalog_source_keys = source_catalog.fetch("sources").map { |source| source.fetch("key") }.sort
-source_seed = migrations.fetch("001-core.sql")[/INSERT INTO research\.source_types.*?ON CONFLICT \(source_type_key\)/m]
-abort "Could not locate source_types seed" unless source_seed
-database_source_keys = source_seed.scan(/^\s*\('([^']+)'/).flatten.sort
-abort "Source catalog and database seed differ" unless catalog_source_keys == database_source_keys
+source_type_inserts = sql.scan(/INSERT INTO research\.source_types\b.*?;/m)
+abort "Could not locate source_types migrations" if source_type_inserts.empty?
+database_source_keys = source_type_inserts.flat_map { |statement| statement.scan(/^\s*\('([^']+)'/).flatten }.uniq.sort
+abort "Source catalog and final migrated database differ" unless catalog_source_keys == database_source_keys
 
 event_manifest = documents.find do |_file, _index, document|
   document["kind"] == "ConfigMap" && document.dig("metadata", "name") == "research-event-contracts"
