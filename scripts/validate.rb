@@ -97,6 +97,7 @@ expected_migrations = %w[
   013-user-attribution-and-ai-history.sql
   014-postgresql-provider-normalization.sql
   015-project-policy-rules.sql
+  016-flexible-public-api.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -145,6 +146,7 @@ required_sql = [
   "2026-11-14.4",
   "2026-11-15.1",
   "2026-11-15.2",
+  "2026-11-27.1",
   "GRANT UPDATE (next_run_at) ON research.collection_specs TO research_ingest",
   "TO research_app, research_readonly"
 ]
