@@ -112,10 +112,10 @@ spec:
               SQL
               done
 
-              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 16
+              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 17
               psql -X -At -v ON_ERROR_STOP=1 -c \
                 "SELECT version || '|' || description FROM research.schema_versions ORDER BY applied_at;"
-              test "$(psql -X -At -c "SELECT count(*) FROM research.source_types")" -ge 21
+              test "$(psql -X -At -c "SELECT count(*) FROM research.source_types")" -ge 22
               test "$(psql -X -At -c "SELECT count(*) FROM research.domain_packs")" -ge 2
               test "$(psql -X -At -c "SELECT count(*) FROM research.processor_definitions")" -ge 5
               test "$(psql -X -At -c "SELECT count(*) FROM research.metric_definitions")" -ge 5

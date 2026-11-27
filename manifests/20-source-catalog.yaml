@@ -79,14 +79,19 @@ data:
         content: [feeds, entries, authors]
       - key: public-web
         category: web
-        auth: public
+        auth: public-or-vault-reference
         default_enabled: false
-        content: [pages, structured-data, links]
+        content: [pages, structured-data, links, authenticated-http, ai-extraction]
       - key: public-api
         category: api
         auth: public-or-vault-reference
         default_enabled: false
-        content: [rest, graphql, records, documents, metrics, pagination, response-mapping]
+        content: [rest, graphql, json, xml, text, records, documents, metrics, pagination, response-mapping, ai-extraction]
+      - key: public-video
+        category: media
+        auth: public-or-vault-reference
+        default_enabled: false
+        content: [video, audio, provided-transcript, transcript-url, transcription-api, openwebui-transcription, ai-extraction]
       - key: file-import
         category: import
         auth: workspace

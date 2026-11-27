@@ -98,6 +98,7 @@ expected_migrations = %w[
   014-postgresql-provider-normalization.sql
   015-project-policy-rules.sql
   016-flexible-public-api.sql
+  017-flexible-media-and-ai-extraction.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 

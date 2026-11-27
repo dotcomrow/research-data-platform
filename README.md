@@ -107,7 +107,8 @@ store only Vault credential references.
 
 Public API tasks can call REST or GraphQL endpoints with response mapping,
 bounded pagination, and optional authentication. Authenticated tasks reference
-a flat Vault path named `secret/research-api-<name>`. Each such secret must
+a flat Vault path named `secret/research-api-<name>` or
+`secret/research-source-<name>`. Each such secret must
 contain exactly one key named `value`; task records and Kubernetes manifests
 never contain the credential itself. The user creates and retains these Vault
 secrets before the task is run.

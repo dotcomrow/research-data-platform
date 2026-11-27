@@ -248,6 +248,9 @@ data:
     path "secret/data/research-api-*" {
       capabilities = ["read"]
     }
+    path "secret/data/research-source-*" {
+      capabilities = ["read"]
+    }
     path "secret/data/directus_db_ssh_tunnel_host" {
       capabilities = ["read"]
     }
