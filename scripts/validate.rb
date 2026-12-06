@@ -134,6 +134,8 @@ required_sql = [
   "CREATE TABLE IF NOT EXISTS research.project_policy_rules",
   "CREATE TABLE IF NOT EXISTS research.project_policy_rule_versions",
   "CREATE TABLE IF NOT EXISTS research.workspace_storage_limits",
+  "entitlement_role text",
+  "quota_bytes bigint NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0)",
   "CREATE TABLE IF NOT EXISTS research.storage_cleanup_rules",
   "research.workspace_storage_usage",
   "ALTER TABLE research.decisions ENABLE ROW LEVEL SECURITY",

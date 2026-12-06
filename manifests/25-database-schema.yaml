@@ -2527,8 +2527,10 @@ data:
 
     CREATE TABLE IF NOT EXISTS research.workspace_storage_limits (
       workspace_id uuid PRIMARY KEY REFERENCES research.workspaces(id) ON DELETE CASCADE,
-      plan_key text NOT NULL DEFAULT 'preview',
-      quota_bytes bigint NOT NULL DEFAULT 5368709120 CHECK (quota_bytes > 0),
+      plan_key text NOT NULL DEFAULT 'unassigned',
+      quota_bytes bigint NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0),
+      entitlement_role text,
+      entitlement_synced_at timestamptz,
       warning_percent integer NOT NULL DEFAULT 80 CHECK (warning_percent BETWEEN 1 AND 100),
       enforcement_mode text NOT NULL DEFAULT 'observe' CHECK (enforcement_mode IN ('observe','warn','block')),
       configured_by text,
@@ -2685,13 +2687,14 @@ data:
     CREATE TRIGGER storage_cleanup_rules_set_updated_at BEFORE UPDATE ON research.storage_cleanup_rules
       FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
 
-    GRANT SELECT ON research.workspace_storage_limits TO research_app, research_ingest, research_readonly;
+    GRANT SELECT, INSERT, UPDATE ON research.workspace_storage_limits TO research_app;
+    GRANT SELECT ON research.workspace_storage_limits TO research_ingest, research_readonly;
     GRANT SELECT, INSERT, UPDATE ON research.storage_cleanup_rules TO research_app;
     GRANT SELECT ON research.storage_cleanup_rules TO research_ingest, research_readonly;
     GRANT EXECUTE ON FUNCTION research.workspace_storage_usage(uuid) TO research_app, research_ingest, research_readonly;
 
     INSERT INTO research.schema_versions(version, description)
-    VALUES ('2026-12-06.1', 'Workspace storage usage, configurable quotas, and preview-safe cleanup rules')
+    VALUES ('2026-12-06.1', 'Google-group storage entitlements, workspace usage, and preview-safe cleanup rules')
     ON CONFLICT (version) DO NOTHING;
 
     COMMIT;
