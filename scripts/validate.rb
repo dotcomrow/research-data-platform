@@ -99,6 +99,7 @@ expected_migrations = %w[
   015-project-policy-rules.sql
   016-flexible-public-api.sql
   017-flexible-media-and-ai-extraction.sql
+  018-storage-governance.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -132,6 +133,11 @@ required_sql = [
   "CREATE TABLE IF NOT EXISTS research.discovery_frontier",
   "CREATE TABLE IF NOT EXISTS research.project_policy_rules",
   "CREATE TABLE IF NOT EXISTS research.project_policy_rule_versions",
+  "CREATE TABLE IF NOT EXISTS research.workspace_storage_limits",
+  "entitlement_role text",
+  "quota_bytes bigint NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0)",
+  "CREATE TABLE IF NOT EXISTS research.storage_cleanup_rules",
+  "research.workspace_storage_usage",
   "ALTER TABLE research.decisions ENABLE ROW LEVEL SECURITY",
   "research.cosine_similarity",
   "research.current_workspace_id",
@@ -148,6 +154,7 @@ required_sql = [
   "2026-11-15.1",
   "2026-11-15.2",
   "2026-11-27.1",
+  "2026-12-06.1",
   "GRANT UPDATE (next_run_at) ON research.collection_specs TO research_ingest",
   "TO research_app, research_readonly"
 ]
