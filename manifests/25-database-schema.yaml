@@ -2516,3 +2516,183 @@ data:
 
     COMMIT;
 
+  018-storage-governance.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    ALTER TABLE research.embeddings
+      ADD COLUMN IF NOT EXISTS content_bytes bigint CHECK (content_bytes IS NULL OR content_bytes >= 0);
+    ALTER TABLE research.report_versions
+      ADD COLUMN IF NOT EXISTS content_bytes bigint CHECK (content_bytes IS NULL OR content_bytes >= 0);
+
+    CREATE TABLE IF NOT EXISTS research.workspace_storage_limits (
+      workspace_id uuid PRIMARY KEY REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      plan_key text NOT NULL DEFAULT 'preview',
+      quota_bytes bigint NOT NULL DEFAULT 5368709120 CHECK (quota_bytes > 0),
+      warning_percent integer NOT NULL DEFAULT 80 CHECK (warning_percent BETWEEN 1 AND 100),
+      enforcement_mode text NOT NULL DEFAULT 'observe' CHECK (enforcement_mode IN ('observe','warn','block')),
+      configured_by text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE IF NOT EXISTS research.storage_cleanup_rules (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES research.projects(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active','paused','disabled')),
+      schedule jsonb NOT NULL DEFAULT '{}'::jsonb,
+      conditions jsonb NOT NULL DEFAULT '{}'::jsonb,
+      actions jsonb NOT NULL DEFAULT '{}'::jsonb,
+      next_run_at timestamptz,
+      last_run_at timestamptz,
+      last_result jsonb,
+      created_by text NOT NULL,
+      updated_by text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      CHECK (project_id IS NOT NULL OR jsonb_typeof(conditions) = 'object')
+    );
+    CREATE INDEX IF NOT EXISTS storage_cleanup_rules_workspace_status_idx
+      ON research.storage_cleanup_rules(workspace_id, status, next_run_at);
+
+    CREATE OR REPLACE FUNCTION research.workspace_storage_usage(p_workspace_id uuid)
+    RETURNS TABLE(category text, bytes bigint, record_count bigint)
+    LANGUAGE sql
+    STABLE
+    AS $$
+      WITH usage AS (
+        SELECT 'collected_data'::text AS category,
+          COALESCE(sum(pg_column_size(a)::bigint +
+            CASE WHEN a.object_uri IS NOT NULL THEN COALESCE(a.content_bytes, 0) ELSE 0 END), 0)::bigint AS bytes,
+          count(*)::bigint AS record_count
+        FROM research.artifacts a
+        WHERE a.workspace_id = p_workspace_id
+
+        UNION ALL
+        SELECT 'generated_data', COALESCE(sum(item_bytes), 0)::bigint, count(*)::bigint
+        FROM (
+          SELECT pg_column_size(e)::bigint AS item_bytes FROM research.entities e WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ea)::bigint FROM research.entity_aliases ea JOIN research.entities e ON e.id = ea.entity_id WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ae)::bigint FROM research.artifact_entities ae JOIN research.artifacts a ON a.id = ae.artifact_id WHERE a.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ei)::bigint FROM research.evidence_items ei WHERE ei.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(o)::bigint FROM research.observations o WHERE o.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(oe)::bigint FROM research.observation_evidence oe JOIN research.observations o ON o.id = oe.observation_id WHERE o.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(e)::bigint + CASE WHEN e.object_uri IS NOT NULL THEN COALESCE(e.content_bytes, 0) ELSE 0 END FROM research.embeddings e WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(c)::bigint FROM research.clusters c WHERE c.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(co)::bigint FROM research.cluster_observations co JOIN research.clusters c ON c.id = co.cluster_id WHERE c.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(f)::bigint FROM research.features f WHERE f.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(s)::bigint FROM research.signals s WHERE s.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(f)::bigint FROM research.findings f WHERE f.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(fe)::bigint FROM research.finding_evidence fe JOIN research.findings f ON f.id = fe.finding_id WHERE f.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(fs)::bigint FROM research.finding_signals fs JOIN research.findings f ON f.id = fs.finding_id WHERE f.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(fs)::bigint FROM research.finding_scores fs JOIN research.findings f ON f.id = fs.finding_id WHERE f.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(d)::bigint FROM research.decisions d WHERE d.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(e)::bigint FROM research.evaluations e WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(a)::bigint FROM research.alerts a JOIN research.alert_rules ar ON ar.id = a.alert_rule_id WHERE ar.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(sp)::bigint FROM research.software_products sp JOIN research.entities e ON e.id = sp.entity_id WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(sl)::bigint FROM research.software_listings sl JOIN research.software_products sp ON sp.entity_id = sl.product_entity_id JOIN research.entities e ON e.id = sp.entity_id WHERE e.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(sf)::bigint FROM research.software_feedback sf JOIN research.evidence_items ei ON ei.id = sf.evidence_item_id WHERE ei.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(cr)::bigint FROM research.competitor_relationships cr JOIN research.projects p ON p.id = cr.project_id WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(em)::bigint FROM research.entity_mentions em WHERE em.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(er)::bigint FROM research.entity_relationships er WHERE er.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ere)::bigint FROM research.entity_relationship_evidence ere JOIN research.entity_relationships er ON er.id = ere.relationship_id WHERE er.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(mc)::bigint FROM research.metric_computations mc WHERE mc.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(emw)::bigint FROM research.entity_metric_windows emw WHERE emw.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rmw)::bigint FROM research.relationship_metric_windows rmw WHERE rmw.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(smw)::bigint FROM research.source_metric_windows smw WHERE smw.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(aa)::bigint FROM research.artifact_analyses aa WHERE aa.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rv)::bigint + CASE WHEN rv.object_uri IS NOT NULL THEN COALESCE(rv.content_bytes, 0) ELSE 0 END FROM research.report_versions rv JOIN research.reports r ON r.id = rv.report_id WHERE r.workspace_id = p_workspace_id
+        ) generated
+
+        UNION ALL
+        SELECT 'questions_answers', COALESCE(sum(item_bytes), 0)::bigint, count(*)::bigint
+        FROM (
+          SELECT pg_column_size(rq)::bigint AS item_bytes FROM research.research_questions rq WHERE rq.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rr)::bigint FROM research.retrieval_runs rr JOIN research.research_questions rq ON rq.id = rr.question_id WHERE rq.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rrs)::bigint FROM research.retrieval_results rrs JOIN research.retrieval_runs rr ON rr.id = rrs.retrieval_run_id JOIN research.research_questions rq ON rq.id = rr.question_id WHERE rq.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ga)::bigint FROM research.generated_answers ga JOIN research.research_questions rq ON rq.id = ga.question_id WHERE rq.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ac)::bigint FROM research.answer_citations ac JOIN research.generated_answers ga ON ga.id = ac.answer_id JOIN research.research_questions rq ON rq.id = ga.question_id WHERE rq.workspace_id = p_workspace_id
+        ) qa
+
+        UNION ALL
+        SELECT 'configuration', COALESCE(sum(item_bytes), 0)::bigint, count(*)::bigint
+        FROM (
+          SELECT pg_column_size(w)::bigint AS item_bytes FROM research.workspaces w WHERE w.id = p_workspace_id
+          UNION ALL SELECT pg_column_size(wp)::bigint FROM research.workspace_principals wp WHERE wp.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(p)::bigint FROM research.projects p WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(pdp)::bigint FROM research.project_domain_packs pdp JOIN research.projects p ON p.id = pdp.project_id WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(sc)::bigint FROM research.source_connections sc WHERE sc.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(sq)::bigint FROM research.search_queries sq JOIN research.projects p ON p.id = sq.project_id WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(cs)::bigint FROM research.collection_specs cs JOIN research.projects p ON p.id = cs.project_id WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(w)::bigint FROM research.watchlists w WHERE w.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(wi)::bigint FROM research.watchlist_items wi JOIN research.watchlists w ON w.id = wi.watchlist_id WHERE w.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ar)::bigint FROM research.alert_rules ar WHERE ar.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(r)::bigint FROM research.reports r WHERE r.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(i)::bigint FROM research.investigations i WHERE i.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(istep)::bigint FROM research.investigation_steps istep JOIN research.investigations i ON i.id = istep.investigation_id WHERE i.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(itl)::bigint FROM research.investigation_task_links itl JOIN research.investigation_steps istep ON istep.id = itl.investigation_step_id JOIN research.investigations i ON i.id = istep.investigation_id WHERE i.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rp)::bigint FROM research.research_programs rp WHERE rp.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rps)::bigint FROM research.research_program_sources rps JOIN research.research_programs rp ON rp.id = rps.program_id WHERE rp.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(rpt)::bigint FROM research.research_program_tasks rpt JOIN research.research_programs rp ON rp.id = rpt.program_id WHERE rp.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ppr)::bigint FROM research.project_policy_rules ppr WHERE ppr.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(pprv)::bigint FROM research.project_policy_rule_versions pprv WHERE pprv.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(wsl)::bigint FROM research.workspace_storage_limits wsl WHERE wsl.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(scr)::bigint FROM research.storage_cleanup_rules scr WHERE scr.workspace_id = p_workspace_id
+        ) configuration
+
+        UNION ALL
+        SELECT 'activity_history', COALESCE(sum(item_bytes), 0)::bigint, count(*)::bigint
+        FROM (
+          SELECT pg_column_size(cr)::bigint AS item_bytes FROM research.collection_runs cr WHERE cr.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(ic)::bigint FROM research.ingestion_cursors ic JOIN research.collection_specs cs ON cs.id = ic.collection_spec_id JOIN research.projects p ON p.id = cs.project_id WHERE p.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(oe)::bigint FROM research.outbox_events oe WHERE oe.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(pf)::bigint FROM research.processing_failures pf WHERE pf.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(pr)::bigint FROM research.processing_runs pr WHERE pr.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(psr)::bigint FROM research.processing_step_runs psr JOIN research.processing_runs pr ON pr.id = psr.processing_run_id WHERE pr.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(df)::bigint FROM research.discovery_frontier df WHERE df.workspace_id = p_workspace_id
+          UNION ALL SELECT pg_column_size(aa)::bigint FROM research.action_audit aa WHERE aa.workspace_id = p_workspace_id
+        ) activity
+      )
+      SELECT categories.category,
+        COALESCE(usage.bytes, 0)::bigint AS bytes,
+        COALESCE(usage.record_count, 0)::bigint AS record_count
+      FROM (VALUES
+        ('collected_data'::text),
+        ('generated_data'::text),
+        ('questions_answers'::text),
+        ('configuration'::text),
+        ('activity_history'::text)
+      ) categories(category)
+      LEFT JOIN usage USING (category)
+      ORDER BY array_position(ARRAY['collected_data','generated_data','questions_answers','configuration','activity_history'], categories.category);
+    $$;
+
+    ALTER TABLE research.workspace_storage_limits ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY workspace_isolation ON research.workspace_storage_limits
+      USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+    ALTER TABLE research.storage_cleanup_rules ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY workspace_isolation ON research.storage_cleanup_rules
+      USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+
+    DROP TRIGGER IF EXISTS workspace_storage_limits_set_updated_at ON research.workspace_storage_limits;
+    CREATE TRIGGER workspace_storage_limits_set_updated_at BEFORE UPDATE ON research.workspace_storage_limits
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+    DROP TRIGGER IF EXISTS storage_cleanup_rules_set_updated_at ON research.storage_cleanup_rules;
+    CREATE TRIGGER storage_cleanup_rules_set_updated_at BEFORE UPDATE ON research.storage_cleanup_rules
+      FOR EACH ROW EXECUTE FUNCTION research.set_updated_at();
+
+    GRANT SELECT ON research.workspace_storage_limits TO research_app, research_ingest, research_readonly;
+    GRANT SELECT, INSERT, UPDATE ON research.storage_cleanup_rules TO research_app;
+    GRANT SELECT ON research.storage_cleanup_rules TO research_ingest, research_readonly;
+    GRANT EXECUTE ON FUNCTION research.workspace_storage_usage(uuid) TO research_app, research_ingest, research_readonly;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-12-06.1', 'Workspace storage usage, configurable quotas, and preview-safe cleanup rules')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
+
