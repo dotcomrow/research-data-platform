@@ -2699,3 +2699,40 @@ data:
 
     COMMIT;
 
+  019-workspace-membership-check.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    -- Workers can verify one active user in the transaction's workspace
+    -- without reading or modifying the membership table directly.
+    CREATE OR REPLACE FUNCTION research.is_active_workspace_user(
+      candidate_workspace_id uuid,
+      principal_subject_id text,
+      require_owner boolean
+    )
+    RETURNS boolean
+    LANGUAGE sql
+    STABLE
+    SECURITY DEFINER
+    SET search_path = pg_catalog, research
+    AS $$
+      SELECT EXISTS (
+        SELECT 1
+        FROM research.workspace_principals AS membership
+        WHERE research.workspace_allowed(candidate_workspace_id)
+          AND membership.workspace_id = candidate_workspace_id
+          AND membership.subject_type = 'user'
+          AND membership.subject_id = principal_subject_id
+          AND membership.status = 'active'
+          AND (NOT require_owner OR membership.workspace_role = 'owner')
+      );
+    $$;
+
+    REVOKE ALL ON FUNCTION research.is_active_workspace_user(uuid, text, boolean) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.is_active_workspace_user(uuid, text, boolean) TO research_ingest;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-12-13.1', 'Scoped worker verification of active workspace membership')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
