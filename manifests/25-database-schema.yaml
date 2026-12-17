@@ -2989,3 +2989,45 @@ data:
     ON CONFLICT (version) DO NOTHING;
 
     COMMIT;
+
+  023-graphql-workflows.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    -- GraphQL authenticates users before sending requests to the scoped worker.
+    -- Withdraw execution rights for the unused HTTP integration functions.
+    REVOKE EXECUTE ON FUNCTION research.start_api_workflow(text,uuid,text,text,jsonb),
+      research.read_api_workflow_run(text,uuid,uuid,text), research.pending_api_workflow_dispatch(),
+      research.mark_api_workflow_dispatched(uuid), research.reap_api_workflow_runs() FROM research_app;
+
+    CREATE OR REPLACE FUNCTION research.pending_graphql_workflow_runs(channel text)
+    RETURNS TABLE (run_id uuid, workspace_id uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      SELECT r.id, r.workspace_id FROM research.api_workflow_runs r
+       WHERE r.status = 'queued' AND r.dispatched_at IS NULL AND r.release_channel = channel
+         AND r.created_at > now() - interval '1 hour'
+       ORDER BY r.created_at, r.id LIMIT 10
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.reap_graphql_workflow_runs(channel text)
+    RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+    BEGIN
+      UPDATE research.api_workflow_runs SET status = 'indeterminate', error_code = 'worker_interrupted', finished_at = now()
+       WHERE status = 'running' AND release_channel = channel AND started_at < now() - interval '5 minutes';
+      UPDATE research.api_workflow_runs SET status = 'failed', error_code = 'queue_expired', finished_at = now()
+       WHERE status = 'queued' AND release_channel = channel AND created_at < now() - interval '1 hour';
+      DELETE FROM research.api_workflow_runs WHERE id IN (
+        SELECT id FROM research.api_workflow_runs
+         WHERE release_channel = channel AND finished_at < now() - interval '30 days'
+         ORDER BY finished_at LIMIT 250
+      );
+    END;
+    $$;
+
+    REVOKE ALL ON FUNCTION research.pending_graphql_workflow_runs(text), research.reap_graphql_workflow_runs(text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.pending_graphql_workflow_runs(text), research.reap_graphql_workflow_runs(text) TO research_ingest;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-12-17.2', 'Use the authenticated GraphQL worker to dispatch Signal API workflow runs')
+    ON CONFLICT (version) DO NOTHING;
+    COMMIT;
