@@ -22,6 +22,7 @@ data:
     research.finding.scored.v1	6	604800000	delete	3600000
     research.question.commands.v1	3	604800000	delete	3600000
     research.answer.generated.v1	3	604800000	delete	3600000
+    research.investigation.commands.v1	3	604800000	delete	3600000
     research.alert.commands.v1	3	604800000	delete	3600000
     research.report.commands.v1	3	604800000	delete	3600000
     research.entity.state.v1	6	604800000	compact,delete	3600000
