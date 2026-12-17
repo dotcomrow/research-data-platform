@@ -104,6 +104,7 @@ expected_migrations = %w[
   020-result-actions.sql
   021-result-actions-channels.sql
   022-api-workflows.sql
+  023-graphql-workflows.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
