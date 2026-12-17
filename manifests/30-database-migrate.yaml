@@ -112,7 +112,7 @@ spec:
               SQL
               done
 
-              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 21
+              test "$(psql -X -At -c "SELECT count(*) FROM research.schema_migrations")" -eq 22
               psql -X -At -v ON_ERROR_STOP=1 -c \
                 "SELECT version || '|' || description FROM research.schema_versions ORDER BY applied_at;"
               test "$(psql -X -At -c "SELECT count(*) FROM research.source_types")" -ge 22
