@@ -230,9 +230,9 @@ data:
 
     ensure_kv_value "$KAFKA_PRINCIPAL_BASE" "research-data-platform"
     ensure_generated_kv_value "${KAFKA_PRINCIPAL_BASE}-password"
-    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-topic-all" "research.collection.commands.v1,research.collection.events.v1,research.artifact.ingested.v1,research.processing.commands.v1,research.processing.events.v1,research.observation.extracted.v1,research.embedding.commands.v1,research.signal.computed.v1,research.metrics.computed.v1,research.finding.scored.v1,research.question.commands.v1,research.answer.generated.v1,research.alert.commands.v1,research.report.commands.v1,research.entity.state.v1,research.finding.state.v1,research.events.dlq.v1"
-    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-read" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
-    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-describe" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-alerts-v1,research-reports-v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-topic-all" "research.collection.commands.v1,research.collection.events.v1,research.artifact.ingested.v1,research.processing.commands.v1,research.processing.events.v1,research.observation.extracted.v1,research.embedding.commands.v1,research.signal.computed.v1,research.metrics.computed.v1,research.finding.scored.v1,research.question.commands.v1,research.answer.generated.v1,research.investigation.commands.v1,research.alert.commands.v1,research.report.commands.v1,research.entity.state.v1,research.finding.state.v1,research.events.dlq.v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-read" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-finding-investigations-v1,research-alerts-v1,research-reports-v1"
+    ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-group-describe" "research-collectors-v1,research-processing-v1,research-embedding-v1,research-analysis-v1,research-metrics-v1,research-projections-v1,research-question-answering-v1,research-finding-investigations-v1,research-alerts-v1,research-reports-v1"
     ensure_kv_value "${KAFKA_PRINCIPAL_BASE}-cluster-describe" "true"
 
     vault policy write research-data-platform - <<'EOF'

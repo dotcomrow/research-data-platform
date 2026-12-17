@@ -52,6 +52,7 @@ data:
       research.finding.scored.v1: findings scored or rescored
       research.question.commands.v1: evidence-retrieval and question-answering requests
       research.answer.generated.v1: evidence-grounded answers generated
+      research.investigation.commands.v1: saved-finding investigation requests
       research.alert.commands.v1: alert-delivery requests
       research.report.commands.v1: report-generation requests
       research.entity.state.v1: compacted entity state
