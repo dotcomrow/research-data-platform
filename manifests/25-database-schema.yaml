@@ -2803,3 +2803,41 @@ data:
     GRANT EXECUTE ON FUNCTION research.pending_preview_result_actions() TO research_ingest;
 
     COMMIT;
+
+  021-result-actions-channels.sql: |
+    BEGIN;
+
+    ALTER TABLE research.result_action_workflows ADD COLUMN IF NOT EXISTS release_channel text
+      NOT NULL DEFAULT 'preview' CHECK (release_channel IN ('preview', 'production'));
+    ALTER TABLE research.result_action_runs ADD COLUMN IF NOT EXISTS release_channel text
+      NOT NULL DEFAULT 'preview' CHECK (release_channel IN ('preview', 'production'));
+
+    -- An incomplete preview marker must never make a workspace eligible for production.
+    CREATE OR REPLACE FUNCTION research.result_action_workspace_channel(
+      workspace_id uuid, workspace_key text, workspace_metadata jsonb
+    ) RETURNS text LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+      SELECT CASE
+        WHEN workspace_key = 'billing-preview-' || workspace_id::text
+          AND nullif(workspace_metadata->>'billing_preview_binding', '') IS NOT NULL THEN 'preview'
+        WHEN NOT starts_with(workspace_key, 'billing-preview-')
+          AND NOT workspace_metadata ? 'billing_preview_binding' THEN 'production'
+      END
+    $$;
+    REVOKE ALL ON FUNCTION research.result_action_workspace_channel(uuid, text, jsonb) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.result_action_workspace_channel(uuid, text, jsonb) TO research_ingest;
+
+    CREATE OR REPLACE FUNCTION research.pending_result_actions(channel text)
+    RETURNS TABLE (workspace_id uuid, run_id uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      SELECT r.workspace_id, r.id
+      FROM research.result_action_runs r
+      JOIN research.workspaces w ON w.id = r.workspace_id
+      WHERE r.status = 'pending' AND w.status = 'active' AND r.release_channel = channel
+        AND research.result_action_workspace_channel(w.id, w.workspace_key, w.metadata) = channel
+      ORDER BY r.created_at, r.id
+      LIMIT 25
+    $$;
+    REVOKE ALL ON FUNCTION research.pending_result_actions(text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.pending_result_actions(text) TO research_ingest;
+
+    COMMIT;

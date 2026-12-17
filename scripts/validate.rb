@@ -102,6 +102,7 @@ expected_migrations = %w[
   018-storage-governance.sql
   019-workspace-membership-check.sql
   020-result-actions.sql
+  021-result-actions-channels.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
