@@ -2841,3 +2841,151 @@ data:
     GRANT EXECUTE ON FUNCTION research.pending_result_actions(text) TO research_ingest;
 
     COMMIT;
+
+  022-api-workflows.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.api_workflows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      principal_id text NOT NULL,
+      release_channel text NOT NULL CHECK (release_channel IN ('preview', 'production')),
+      name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+      definition jsonb NOT NULL CHECK (jsonb_typeof(definition) = 'object'),
+      credential_hash text CHECK (credential_hash ~ '^[a-f0-9]{64}$'),
+      enabled boolean NOT NULL DEFAULT false,
+      revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+      UNIQUE (workspace_id, project_id, principal_id, release_channel)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.api_workflow_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      workflow_id uuid NOT NULL REFERENCES research.api_workflows(id) ON DELETE CASCADE,
+      workflow_revision integer NOT NULL,
+      release_channel text NOT NULL CHECK (release_channel IN ('preview', 'production')),
+      idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),
+      input jsonb NOT NULL CHECK (jsonb_typeof(input) = 'object' AND octet_length(input::text) <= 8192),
+      status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed','cancelled','indeterminate')),
+      output jsonb,
+      error_code text,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      dispatched_at timestamptz,
+      started_at timestamptz,
+      finished_at timestamptz,
+      UNIQUE (workflow_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS api_workflow_run_history_idx ON research.api_workflow_runs (workflow_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS api_workflow_dispatch_idx ON research.api_workflow_runs (created_at) WHERE dispatched_at IS NULL AND status = 'queued';
+    CREATE INDEX IF NOT EXISTS api_workflow_finished_idx ON research.api_workflow_runs (finished_at) WHERE finished_at IS NOT NULL;
+
+    ALTER TABLE research.api_workflows ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE research.api_workflow_runs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.api_workflows;
+    CREATE POLICY workspace_isolation ON research.api_workflows
+      USING (research.workspace_allowed(workspace_id)) WITH CHECK (research.workspace_allowed(workspace_id));
+    DROP POLICY IF EXISTS workspace_isolation ON research.api_workflow_runs;
+    CREATE POLICY workspace_isolation ON research.api_workflow_runs
+      USING (research.workspace_allowed(workspace_id)) WITH CHECK (research.workspace_allowed(workspace_id));
+    REVOKE ALL ON research.api_workflows, research.api_workflow_runs FROM PUBLIC, research_app, research_readonly;
+    GRANT SELECT, INSERT, UPDATE ON research.api_workflows, research.api_workflow_runs TO research_ingest;
+
+    -- External callers never supply a workspace or principal. Both are bound to the credential.
+    CREATE OR REPLACE FUNCTION research.start_api_workflow(
+      channel text, workflow uuid, credential text, request_key text, request_input jsonb
+    ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+    DECLARE
+      f research.api_workflows%ROWTYPE;
+      r research.api_workflow_runs%ROWTYPE;
+    BEGIN
+      SELECT wf.* INTO f
+        FROM research.api_workflows wf
+        JOIN research.workspaces w ON w.id = wf.workspace_id AND w.status = 'active'
+        JOIN research.projects p ON p.id = wf.project_id AND p.workspace_id = w.id AND p.status = 'active'
+       WHERE wf.id = workflow AND wf.release_channel = channel AND wf.credential_hash = credential
+         AND research.result_action_workspace_channel(w.id, w.workspace_key, w.metadata) = channel
+         AND EXISTS (
+           SELECT 1 FROM research.workspace_principals m
+            WHERE m.workspace_id = w.id AND m.subject_type = 'user' AND m.subject_id = wf.principal_id
+              AND m.status = 'active' AND (channel <> 'preview' OR m.workspace_role = 'owner')
+         )
+       FOR UPDATE OF wf;
+      IF NOT FOUND THEN RETURN NULL; END IF;
+      SELECT * INTO r FROM research.api_workflow_runs WHERE workflow_id = f.id AND idempotency_key = request_key;
+      IF FOUND THEN
+        IF r.input <> request_input THEN RETURN jsonb_build_object('error','idempotency_key_conflict'); END IF;
+      ELSE
+        IF NOT f.enabled THEN RETURN jsonb_build_object('error','workflow_paused'); END IF;
+        IF NOT (request_input ? (f.definition->>'inputField')) THEN
+          RETURN jsonb_build_object('error','required_input_missing');
+        END IF;
+        IF (SELECT count(*) FROM research.api_workflow_runs WHERE workflow_id = f.id AND created_at > now() - interval '1 hour') >= 60
+           OR (SELECT count(*) FROM research.api_workflow_runs WHERE workflow_id = f.id AND status IN ('queued','running')) >= 10 THEN
+          RETURN jsonb_build_object('error','workflow_run_limit');
+        END IF;
+        INSERT INTO research.api_workflow_runs (workspace_id, workflow_id, workflow_revision, release_channel, idempotency_key, input)
+        VALUES (f.workspace_id, f.id, f.revision, channel, request_key, request_input) RETURNING * INTO r;
+      END IF;
+      RETURN jsonb_build_object('runId', r.id, 'status', r.status);
+    END;
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.read_api_workflow_run(channel text, workflow uuid, run uuid, credential text)
+    RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      SELECT jsonb_build_object('runId', r.id, 'status', r.status, 'output', r.output, 'error', r.error_code)
+        FROM research.api_workflow_runs r
+        JOIN research.api_workflows f ON f.id = r.workflow_id AND f.workspace_id = r.workspace_id
+        JOIN research.workspaces w ON w.id = r.workspace_id AND w.status = 'active'
+        JOIN research.projects p ON p.id = f.project_id AND p.workspace_id = w.id AND p.status = 'active'
+       WHERE r.id = run AND f.id = workflow AND r.release_channel = channel AND f.release_channel = channel
+         AND f.credential_hash = credential
+         AND research.result_action_workspace_channel(w.id, w.workspace_key, w.metadata) = channel
+         AND EXISTS (
+           SELECT 1 FROM research.workspace_principals m
+            WHERE m.workspace_id = w.id AND m.subject_type = 'user' AND m.subject_id = f.principal_id
+              AND m.status = 'active' AND (channel <> 'preview' OR m.workspace_role = 'owner')
+         )
+    $$;
+
+    -- Relay queries expose identifiers only. The service holds row locks until Kafka acknowledges.
+    CREATE OR REPLACE FUNCTION research.pending_api_workflow_dispatch()
+    RETURNS TABLE (run_id uuid, workspace_id uuid, release_channel text)
+    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      SELECT r.id, r.workspace_id, r.release_channel FROM research.api_workflow_runs r
+       WHERE r.status = 'queued' AND r.dispatched_at IS NULL
+         AND r.created_at > now() - interval '1 hour'
+       ORDER BY r.created_at, r.id LIMIT 10 FOR UPDATE SKIP LOCKED
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.mark_api_workflow_dispatched(run uuid)
+    RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      UPDATE research.api_workflow_runs SET dispatched_at = now() WHERE id = run AND dispatched_at IS NULL
+    $$;
+
+    CREATE OR REPLACE FUNCTION research.reap_api_workflow_runs()
+    RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+    BEGIN
+      UPDATE research.api_workflow_runs SET status = 'indeterminate', error_code = 'worker_interrupted', finished_at = now()
+       WHERE status = 'running' AND started_at < now() - interval '5 minutes';
+      UPDATE research.api_workflow_runs SET status = 'failed', error_code = 'queue_expired', finished_at = now()
+       WHERE status = 'queued' AND created_at < now() - interval '1 hour';
+      DELETE FROM research.api_workflow_runs WHERE id IN (
+        SELECT id FROM research.api_workflow_runs WHERE finished_at < now() - interval '30 days' LIMIT 250
+      );
+    END;
+    $$;
+
+    REVOKE ALL ON FUNCTION research.start_api_workflow(text,uuid,text,text,jsonb),
+      research.read_api_workflow_run(text,uuid,uuid,text), research.pending_api_workflow_dispatch(),
+      research.mark_api_workflow_dispatched(uuid), research.reap_api_workflow_runs() FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.start_api_workflow(text,uuid,text,text,jsonb),
+      research.read_api_workflow_run(text,uuid,uuid,text), research.pending_api_workflow_dispatch(),
+      research.mark_api_workflow_dispatched(uuid), research.reap_api_workflow_runs() TO research_app;
+
+    INSERT INTO research.schema_versions(version, description)
+    VALUES ('2026-12-17.1', 'Signal API workflow definitions, scoped credentials and durable runs')
+    ON CONFLICT (version) DO NOTHING;
+
+    COMMIT;
