@@ -2736,3 +2736,70 @@ data:
     ON CONFLICT (version) DO NOTHING;
 
     COMMIT;
+
+  020-result-actions.sql: |
+    BEGIN;
+
+    CREATE TABLE IF NOT EXISTS research.result_action_workflows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      principal_id text NOT NULL,
+      recipient_email text NOT NULL CHECK (length(recipient_email) <= 254),
+      name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+      definition jsonb NOT NULL CHECK (jsonb_typeof(definition) = 'object'),
+      revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+      enabled boolean NOT NULL DEFAULT false,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (workspace_id, project_id, principal_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS research.result_action_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      workflow_id uuid NOT NULL REFERENCES research.result_action_workflows(id) ON DELETE CASCADE,
+      workflow_revision integer NOT NULL,
+      result_id uuid NOT NULL REFERENCES research.artifact_analyses(id) ON DELETE CASCADE,
+      idempotency_key text NOT NULL UNIQUE,
+      kind text NOT NULL CHECK (kind IN ('automatic', 'test')),
+      subject text NOT NULL CHECK (length(subject) BETWEEN 1 AND 100),
+      body text NOT NULL CHECK (length(body) BETWEEN 1 AND 240),
+      status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'queued', 'cancelled')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      queued_at timestamptz
+    );
+    CREATE INDEX IF NOT EXISTS result_action_pending_idx
+      ON research.result_action_runs (created_at) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS result_action_workflow_runs_idx
+      ON research.result_action_runs (workflow_id, created_at DESC);
+
+    ALTER TABLE research.result_action_workflows ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE research.result_action_runs ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.result_action_workflows;
+    CREATE POLICY workspace_isolation ON research.result_action_workflows
+      USING (research.workspace_allowed(workspace_id)) WITH CHECK (research.workspace_allowed(workspace_id));
+    DROP POLICY IF EXISTS workspace_isolation ON research.result_action_runs;
+    CREATE POLICY workspace_isolation ON research.result_action_runs
+      USING (research.workspace_allowed(workspace_id)) WITH CHECK (research.workspace_allowed(workspace_id));
+
+    GRANT SELECT, INSERT, UPDATE ON research.result_action_workflows, research.result_action_runs TO research_ingest;
+
+    -- The relay discovers only pending identifiers. It loads the payload under
+    -- normal workspace RLS after reacquiring the current owner and workflow locks.
+    CREATE OR REPLACE FUNCTION research.pending_preview_result_actions()
+    RETURNS TABLE (workspace_id uuid, run_id uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, research AS $$
+      SELECT r.workspace_id, r.id
+      FROM research.result_action_runs r
+      JOIN research.workspaces w ON w.id = r.workspace_id
+      WHERE r.status = 'pending' AND w.status = 'active'
+        AND w.workspace_key = 'billing-preview-' || w.id::text
+        AND w.metadata ? 'billing_preview_binding'
+      ORDER BY r.created_at, r.id
+      LIMIT 25
+    $$;
+    REVOKE ALL ON FUNCTION research.pending_preview_result_actions() FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.pending_preview_result_actions() TO research_ingest;
+
+    COMMIT;
