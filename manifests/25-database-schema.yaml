@@ -3117,3 +3117,56 @@ data:
     VALUES ('2026-12-17.4', 'Scoped saved-finding workflows and durable step outcomes')
     ON CONFLICT (version) DO NOTHING;
     COMMIT;
+
+  026-dataset-workflows.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+    CREATE TABLE IF NOT EXISTS research.dataset_workflows (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      workspace_id uuid NOT NULL REFERENCES research.workspaces(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES research.projects(id) ON DELETE CASCADE,
+      principal_id text NOT NULL,
+      release_channel text NOT NULL CHECK (release_channel IN ('preview','production')),
+      name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+      definition jsonb NOT NULL CHECK (jsonb_typeof(definition)='object' AND octet_length(definition::text)<=65536),
+      revision integer NOT NULL DEFAULT 1 CHECK (revision>0),
+      schedule text NOT NULL DEFAULT 'manual' CHECK (schedule IN ('manual','daily','weekly')),
+      next_run_at timestamptz,
+      last_run_at timestamptz,
+      last_run jsonb CHECK (last_run IS NULL OR octet_length(last_run::text)<=262144),
+      last_error text,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE(workspace_id,project_id,principal_id,release_channel),
+      CHECK ((schedule='manual')=(next_run_at IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS dataset_workflows_due_idx ON research.dataset_workflows(release_channel,next_run_at,id)
+      WHERE schedule<>'manual';
+    ALTER TABLE research.dataset_workflows ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace_isolation ON research.dataset_workflows;
+    CREATE POLICY workspace_isolation ON research.dataset_workflows USING (research.workspace_allowed(workspace_id))
+      WITH CHECK (research.workspace_allowed(workspace_id));
+    REVOKE ALL ON research.dataset_workflows FROM PUBLIC,research_app,research_readonly;
+    GRANT SELECT,INSERT,UPDATE ON research.dataset_workflows TO research_ingest;
+    CREATE OR REPLACE FUNCTION research.pending_dataset_workflows(channel text)
+    RETURNS TABLE(workflow_id uuid,workspace_id uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,research AS $$
+      SELECT f.id,f.workspace_id FROM research.dataset_workflows f
+      JOIN research.projects p ON p.id=f.project_id AND p.workspace_id=f.workspace_id
+      WHERE f.release_channel=channel AND f.schedule<>'manual' AND f.next_run_at<=now() AND p.status='active'
+      ORDER BY f.next_run_at,f.id LIMIT 10
+    $$;
+    REVOKE ALL ON FUNCTION research.pending_dataset_workflows(text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.pending_dataset_workflows(text) TO research_ingest;
+    -- Only aggregate byte counts are exposed to the storage API; the owner-scoped
+    -- definition and evaluation remain readable by the ingest worker only.
+    CREATE OR REPLACE FUNCTION research.dataset_workflow_storage_usage(p_workspace_id uuid)
+    RETURNS TABLE(bytes bigint,record_count bigint) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,research AS $$
+      SELECT COALESCE(sum(pg_column_size(f)::bigint),0)::bigint,count(*)::bigint FROM research.dataset_workflows f
+      WHERE f.workspace_id=p_workspace_id AND research.workspace_allowed(p_workspace_id)
+    $$;
+    REVOKE ALL ON FUNCTION research.dataset_workflow_storage_usage(uuid) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.dataset_workflow_storage_usage(uuid) TO research_app,research_ingest,research_readonly;
+    INSERT INTO research.schema_versions(version,description)
+    VALUES ('2026-12-25.1','Versioned project dataset workflow definitions and scheduled bounded evaluations')
+    ON CONFLICT(version) DO NOTHING;
+    COMMIT;

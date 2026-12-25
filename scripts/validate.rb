@@ -107,6 +107,7 @@ expected_migrations = %w[
   023-graphql-workflows.sql
   024-graphql-workflow-integrations.sql
   025-finding-workflows.sql
+  026-dataset-workflows.sql
 ]
 abort "Expected migrations #{expected_migrations.join(', ')}, found #{migrations.keys.join(', ')}" unless migrations.keys.sort == expected_migrations
 
@@ -226,4 +227,5 @@ abort "Kafka ACL declaration is missing topics: #{missing_acl_topics.join(', ')}
 puts "Validated #{documents.length} Kubernetes objects across #{files.length} manifest files."
 puts "Validated #{migrations.length} ordered migrations and #{event_topics.length} Kafka topic contracts."
 puts "Embedded Job scripts, GitOps identities, source catalog, schema contracts, and event envelope are consistent."
+
 
