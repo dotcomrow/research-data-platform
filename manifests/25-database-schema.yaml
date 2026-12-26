@@ -3170,3 +3170,31 @@ data:
     VALUES ('2026-12-25.1','Versioned project dataset workflow definitions and scheduled bounded evaluations')
     ON CONFLICT(version) DO NOTHING;
     COMMIT;
+  027-dataset-ai-runs.sql: |
+    \set ON_ERROR_STOP on
+    BEGIN;
+    ALTER TABLE research.dataset_workflows
+      ADD COLUMN IF NOT EXISTS run_status text NOT NULL DEFAULT 'idle' CHECK (run_status IN ('idle','queued','running','succeeded','failed')),
+      ADD COLUMN IF NOT EXISTS run_requested boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS run_state jsonb CHECK (run_state IS NULL OR octet_length(run_state::text)<=33554432),
+      ADD COLUMN IF NOT EXISTS run_progress jsonb CHECK (run_progress IS NULL OR octet_length(run_progress::text)<=8192),
+      ADD COLUMN IF NOT EXISTS run_lease uuid,
+      ADD COLUMN IF NOT EXISTS run_lease_until timestamptz;
+    CREATE INDEX IF NOT EXISTS dataset_workflows_running_idx ON research.dataset_workflows(release_channel,updated_at,id)
+      WHERE run_requested OR run_status='running';
+    CREATE OR REPLACE FUNCTION research.pending_dataset_workflows(channel text)
+    RETURNS TABLE(workflow_id uuid,workspace_id uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,research AS $$
+      SELECT f.id,f.workspace_id FROM research.dataset_workflows f
+      JOIN research.projects p ON p.id=f.project_id AND p.workspace_id=f.workspace_id
+      WHERE f.release_channel=channel AND p.status='active'
+        AND (f.run_requested OR f.run_status='running' OR (f.schedule<>'manual' AND f.next_run_at<=now()))
+        AND (f.run_lease_until IS NULL OR f.run_lease_until<=now())
+      ORDER BY f.updated_at,f.id LIMIT 10
+    $$;
+    REVOKE ALL ON FUNCTION research.pending_dataset_workflows(text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION research.pending_dataset_workflows(text) TO research_ingest;
+    INSERT INTO research.schema_versions(version,description)
+    VALUES ('2026-12-25.2','Checkpointed local AI dataset workflow runs and bounded results')
+    ON CONFLICT(version) DO NOTHING;
+    COMMIT;
