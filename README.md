@@ -201,3 +201,9 @@ YouTube, Product Hunt, GitHub issues/discussions, Stack Overflow, G2,
 Capterra, Trustpilot, public forums, RSS/Atom, public web pages/APIs, files,
 and manual research notes. Finance/news-oriented connector types are reserved
 but disabled so they can become a later domain pack without a schema rewrite.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.
